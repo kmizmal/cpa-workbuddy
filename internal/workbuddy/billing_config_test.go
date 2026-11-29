@@ -206,6 +206,21 @@ func (h *fakeHostHarness) call(method string, raw []byte) ([]byte, error) {
 		files := slices.Clone(h.files)
 		h.mu.Unlock()
 		return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"files": files}})
+	case "host.auth.get_runtime":
+		var req struct {
+			AuthIndex string `json:"auth_index"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, entry := range h.files {
+			if entry["auth_index"] == req.AuthIndex {
+				return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"auth": entry}})
+			}
+		}
+		return []byte(`{"ok":false,"error":{"code":"not_found"}}`), nil
 	case "host.auth.get":
 		var req struct {
 			AuthIndex string `json:"auth_index"`

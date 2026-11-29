@@ -73,7 +73,7 @@ func ConfigFields() []ConfigField {
 			Name:        "auto_checkin_time",
 			Type:        "string",
 			Default:     DefaultAutoCheckinTime,
-			Description: "Daily anchor time (HH:MM local time) with +/-3h random jitter",
+			Description: "Daily anchor (HH:MM host local time); accounts run at staggered random times within +/-3h",
 		},
 	}
 }

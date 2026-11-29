@@ -73,93 +73,179 @@ func (s *Service) wakeScheduler() {
 }
 
 func (s *Service) runSchedulerLoop() {
-	var lastRunDate string
-	var scheduledAnchor string
-	var nextRun time.Time
-
-	recompute := func(now time.Time) {
+	var completedDay string
+	var nextAllowed time.Time
+	// Keep completed identities if the current window is replanned.
+	completed := make(map[string]string)
+	for s.execCtx.Err() == nil {
 		cfg := s.Config()
 		if !cfg.AutoCheckinEnabled {
-			nextRun = time.Time{}
-			scheduledAnchor = ""
-			s.schedMu.Lock()
-			s.schedState.Enabled = false
-			s.schedState.AnchorTime = cfg.AutoCheckinTime
-			s.schedState.JitterRange = "±3h"
-			s.schedState.NextRunAt = nil
-			s.schedMu.Unlock()
-			return
+			s.waitScheduledUntil(time.Time{}, cfg)
+			continue
 		}
-		if nextRun.IsZero() || scheduledAnchor != cfg.AutoCheckinTime || !nextRun.After(now) {
-			nextRun = ComputeNextJitteredRun(now, cfg.AutoCheckinTime, lastRunDate, cryptoJitterOffset)
-			scheduledAnchor = cfg.AutoCheckinTime
+		window := nextDailyWindow(time.Now(), cfg.AutoCheckinTime, completedDay)
+		if !s.waitScheduledUntil(window.start, cfg) {
+			continue
 		}
-		nCopy := nextRun
-		s.schedMu.Lock()
-		s.schedState.Enabled = true
-		s.schedState.AnchorTime = cfg.AutoCheckinTime
-		s.schedState.JitterRange = "±3h"
-		s.schedState.NextRunAt = &nCopy
-		s.schedMu.Unlock()
-	}
-
-	recompute(time.Now())
-
-	for {
-		var timer *time.Timer
-		var timerCh <-chan time.Time
-		if !nextRun.IsZero() {
-			wait := max(time.Until(nextRun), time.Second)
-			timer = time.NewTimer(wait)
-			timerCh = timer.C
-		}
-
-		select {
-		case <-s.execCtx.Done():
-			if timer != nil {
-				timer.Stop()
+		if s.runScheduledWindow(window, cfg, completed, &nextAllowed) {
+			completedDay = window.day
+			for id, day := range completed {
+				if day <= completedDay {
+					delete(completed, id)
+				}
 			}
-			return
-		case <-s.schedWake:
-			if timer != nil {
-				timer.Stop()
-			}
-			recompute(time.Now())
-		case <-timerCh:
-			now := time.Now()
-			cfg := s.Config()
-			if !cfg.AutoCheckinEnabled {
-				recompute(now)
-				continue
-			}
-
-			lastRunDate = now.Format("2006-01-02")
-			s.executeScheduledRun()
-			nextRun = time.Time{}
-			recompute(time.Now())
 		}
 	}
 }
 
-func (s *Service) executeScheduledRun() {
-	call := s.currentHostCall()
-	if call == nil {
-		return
+// waitScheduledUntil leaves an unchanged plan intact across unrelated wakes
+// (the host can rebind its callback on any runtime invocation).
+func (s *Service) waitScheduledUntil(at time.Time, cfg PluginConfig) bool {
+	s.schedMu.Lock()
+	s.schedState.NextRunAt = nil
+	if !at.IsZero() {
+		s.schedState.NextRunAt = &at
+	}
+	s.schedMu.Unlock()
+	for s.execCtx.Err() == nil && s.sameSchedule(cfg) {
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if !at.IsZero() {
+			wait := time.Until(at)
+			if wait <= 0 {
+				return true
+			}
+			timer = time.NewTimer(wait)
+			timerCh = timer.C
+		}
+		select {
+		case <-s.execCtx.Done():
+		case <-s.schedWake:
+		case <-timerCh:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+	return false
+}
+
+func (s *Service) sameSchedule(cfg PluginConfig) bool {
+	current := s.Config()
+	return current.AutoCheckinEnabled == cfg.AutoCheckinEnabled && current.AutoCheckinTime == cfg.AutoCheckinTime
+}
+
+func (s *Service) runScheduledWindow(window dailyWindow, cfg PluginConfig, completed map[string]string, nextAllowed *time.Time) (finished bool) {
+	var slots []scheduledAccount
+	var err error
+	var start time.Time
+	for time.Now().Before(window.end) {
+		var entries []hostAuthEntry
+		entries, err = hostAuthList(s.currentHostCall())
+		start = maxTime(window.start, time.Now())
+		if err == nil {
+			slots = planScheduledAccounts(entries, start, window.end, cryptoJitterOffset)
+			if len(slots) > 0 {
+				break
+			}
+		}
+		// Accounts can appear after the host starts the plugin. Do not
+		// consume the entire day on an empty or transiently failed listing.
+		if !s.waitScheduledUntil(earliestTime(time.Now().Add(5*time.Minute), window.end), cfg) {
+			return false
+		}
+	}
+
+	results := make([]DailyActionResult, 0, len(slots))
+	missed := 0
+	defer func() {
+		if s.execCtx.Err() == nil && (finished || len(results) > 0) {
+			s.finishScheduledWindow(s.currentHostCall(), results, missed, err)
+		}
+	}()
+	for i, slot := range slots {
+		at := maxTime(slot.at, *nextAllowed)
+		if at.After(window.end) {
+			missed = len(slots) - i
+			break
+		}
+		if !s.waitScheduledUntil(at, cfg) {
+			return false
+		}
+		if time.Now().After(window.end) {
+			missed = len(slots) - i
+			break
+		}
+		if res, ran := s.executeScheduledAccount(s.currentHostCall(), slot.entry, window, cfg, completed); ran {
+			results = append(results, res)
+			// If a slow request consumed another slot, don't start the next
+			// account immediately. Shorten the gap only for dense windows.
+			gap := max(time.Second, min(time.Minute, window.end.Sub(start)/time.Duration(len(slots))/2))
+			*nextAllowed = time.Now().Add(gap)
+		}
+	}
+	return s.sameSchedule(cfg)
+}
+
+func (s *Service) executeScheduledAccount(call func(string, []byte) ([]byte, error), entry hostAuthEntry, window dailyWindow, cfg PluginConfig, completed map[string]string) (DailyActionResult, bool) {
+	// Recheck eligibility using host state: an account can be disabled,
+	// removed or replaced while its slot is pending.
+	enabled, err := hostAuthStillEnabled(call, entry)
+	if err != nil {
+		return dailyActionLoadFailure(entry, err), true
+	}
+	if !enabled || !s.sameSchedule(cfg) || s.execCtx.Err() != nil || time.Now().After(window.end) {
+		return DailyActionResult{}, false
+	}
+	rec, err := hostAuthGet(call, entry.AuthIndex)
+	if err != nil {
+		return dailyActionLoadFailure(entry, err), true
+	}
+	if rec.Auth.Disabled || completed[rec.Auth.ID] >= window.day || !s.sameSchedule(cfg) || s.execCtx.Err() != nil || time.Now().After(window.end) {
+		return DailyActionResult{}, false
 	}
 
 	s.schedMu.Lock()
 	s.schedState.Running = true
 	s.schedMu.Unlock()
+	defer func() {
+		s.schedMu.Lock()
+		s.schedState.Running = false
+		s.schedMu.Unlock()
+	}()
+	ctx, cancel := context.WithDeadline(s.execCtx, earliestTime(time.Now().Add(3*time.Minute), window.end))
+	defer cancel()
+	// A refresh or account lock can outlast the window or a config change.
+	// Check at the outbound boundary, including operations after a probe.
+	guardedCall := func(method string, raw []byte) ([]byte, error) {
+		if method == "host.http.do" && (ctx.Err() != nil || !s.sameSchedule(cfg) || time.Now().After(window.end)) {
+			return nil, context.Canceled
+		}
+		return call(method, raw)
+	}
+	rec, err = s.ensureFreshCredential(ctx, "", guardedCall, rec)
+	if err != nil {
+		return dailyActionLoadFailure(entry, err), true
+	}
+	res, ran := s.runDailyActionRecord(ctx, "", guardedCall, rec, "all")
+	switch res.Outcome {
+	case "claimed", "done", "lit", "already_lit":
+		completed[rec.Auth.ID] = window.day
+	}
+	return res, ran
+}
 
-	runCtx, cancel := context.WithTimeout(s.execCtx, 3*time.Minute)
-	results, err := s.RunAllDailyActions(runCtx, "", call, "all")
-	cancel()
-
+func (s *Service) finishScheduledWindow(call func(string, []byte) ([]byte, error), results []DailyActionResult, missed int, err error) {
 	finishedAt := time.Now().UTC()
 	summary := summarizeDailyResults(results, err)
-
+	if missed > 0 {
+		if len(results) == 0 {
+			summary = fmt.Sprintf("窗口已结束，未执行 %d 个账号", missed)
+		} else {
+			summary += fmt.Sprintf("，窗口结束未执行 %d", missed)
+		}
+	}
 	s.schedMu.Lock()
-	s.schedState.Running = false
 	s.schedState.LastRunAt = &finishedAt
 	s.schedState.LastRunSummary = summary
 	s.schedMu.Unlock()
@@ -167,7 +253,24 @@ func (s *Service) executeScheduledRun() {
 	emitHostLog(call, "", "info", "WorkBuddy daily scheduled check-in/bonus finished", map[string]any{
 		"summary": summary,
 		"count":   len(results),
+		"missed":  missed,
 	})
+}
+
+func earliestTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func maxTime(first time.Time, others ...time.Time) time.Time {
+	for _, other := range others {
+		if other.After(first) {
+			first = other
+		}
+	}
+	return first
 }
 
 func summarizeDailyResults(results []DailyActionResult, err error) string {

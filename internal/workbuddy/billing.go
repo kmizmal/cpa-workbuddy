@@ -1169,36 +1169,38 @@ func (s *Service) RunAllDailyActions(ctx context.Context, callbackID string, cal
 		}
 		rec, err := s.resolveAuthRecord(ctx, callbackID, call, entry.AuthIndex, nil)
 		if err != nil {
-			results = append(results, DailyActionResult{
-				AuthIndex:   entry.AuthIndex,
-				AuthID:      entry.ID,
-				Label:       entry.Label,
-				Outcome:     "failed",
-				Message:     err.Error(),
-				PerformedAt: time.Now().UTC(),
-			})
+			results = append(results, dailyActionLoadFailure(entry, err))
 			continue
 		}
-		switch targetKind {
-		case "checkin":
-			if rec.Site.id != "workbuddy" {
-				continue
-			}
-			results = append(results, s.runAccountCheckinRecord(ctx, callbackID, call, rec))
-		case "daily_bonus":
-			if rec.Site.id != "workbuddy-ai" {
-				continue
-			}
-			results = append(results, s.runAccountDailyBonusRecord(ctx, callbackID, call, rec))
-		default:
-			if rec.Site.id == "workbuddy" {
-				results = append(results, s.runAccountCheckinRecord(ctx, callbackID, call, rec))
-			} else {
-				results = append(results, s.runAccountDailyBonusRecord(ctx, callbackID, call, rec))
-			}
+		if res, ran := s.runDailyActionRecord(ctx, callbackID, call, rec, targetKind); ran {
+			results = append(results, res)
 		}
 	}
 	return results, nil
+}
+
+func (s *Service) runDailyActionRecord(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord, targetKind string) (DailyActionResult, bool) {
+	if rec.Site.id == "workbuddy" {
+		if targetKind == "daily_bonus" {
+			return DailyActionResult{}, false
+		}
+		return s.runAccountCheckinRecord(ctx, callbackID, call, rec), true
+	}
+	if targetKind == "checkin" || targetKind == "daily_bonus" && rec.Site.id != "workbuddy-ai" {
+		return DailyActionResult{}, false
+	}
+	return s.runAccountDailyBonusRecord(ctx, callbackID, call, rec), true
+}
+
+func dailyActionLoadFailure(entry hostAuthEntry, err error) DailyActionResult {
+	return DailyActionResult{
+		AuthIndex:   entry.AuthIndex,
+		AuthID:      entry.ID,
+		Label:       entry.Label,
+		Outcome:     "failed",
+		Message:     err.Error(),
+		PerformedAt: time.Now().UTC(),
+	}
 }
 
 func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (json.RawMessage, error) {
