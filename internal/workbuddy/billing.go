@@ -1169,39 +1169,67 @@ func (s *Service) RunAllDailyActions(ctx context.Context, callbackID string, cal
 		}
 		rec, err := s.resolveAuthRecord(ctx, callbackID, call, entry.AuthIndex, nil)
 		if err != nil {
-			results = append(results, DailyActionResult{
-				AuthIndex:   entry.AuthIndex,
-				AuthID:      entry.ID,
-				Label:       entry.Label,
-				Outcome:     "failed",
-				Message:     err.Error(),
-				PerformedAt: time.Now().UTC(),
-			})
+			results = append(results, dailyActionLoadFailure(entry, err))
 			continue
 		}
-		switch targetKind {
-		case "checkin":
-			if rec.Site.id != "workbuddy" {
-				continue
-			}
-			results = append(results, s.runAccountCheckinRecord(ctx, callbackID, call, rec))
-		case "daily_bonus":
-			if rec.Site.id != "workbuddy-ai" {
-				continue
-			}
-			results = append(results, s.runAccountDailyBonusRecord(ctx, callbackID, call, rec))
-		default:
-			if rec.Site.id == "workbuddy" {
-				results = append(results, s.runAccountCheckinRecord(ctx, callbackID, call, rec))
-			} else {
-				results = append(results, s.runAccountDailyBonusRecord(ctx, callbackID, call, rec))
-			}
+		if res, ran := s.runDailyActionRecord(ctx, callbackID, call, rec, targetKind); ran {
+			results = append(results, res)
 		}
 	}
 	return results, nil
 }
 
-func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (json.RawMessage, error) {
+func (s *Service) runDailyActionRecord(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord, targetKind string) (DailyActionResult, bool) {
+	if rec.Site.id == "workbuddy" {
+		if targetKind == "daily_bonus" {
+			return DailyActionResult{}, false
+		}
+		return s.runAccountCheckinRecord(ctx, callbackID, call, rec), true
+	}
+	if targetKind == "checkin" || targetKind == "daily_bonus" && rec.Site.id != "workbuddy-ai" {
+		return DailyActionResult{}, false
+	}
+	return s.runAccountDailyBonusRecord(ctx, callbackID, call, rec), true
+}
+
+func dailyActionLoadFailure(entry hostAuthEntry, err error) DailyActionResult {
+	return DailyActionResult{
+		AuthIndex:   entry.AuthIndex,
+		AuthID:      entry.ID,
+		Label:       entry.Label,
+		Outcome:     "failed",
+		Message:     err.Error(),
+		PerformedAt: time.Now().UTC(),
+	}
+}
+
+type scheduledSubmissionKey struct{}
+
+type scheduledSubmission struct {
+	before    func() error
+	startedAt time.Time
+	uncertain bool
+}
+
+func dailySubmissionRejected(path string, err error) bool {
+	apiErr, ok := err.(*apiCallError)
+	if !ok || apiErr.unreadable {
+		return false
+	}
+	if apiErr.invalidToken || apiErr.status == http.StatusUnauthorized {
+		return true
+	}
+	if path != cnDailyCheckinPath || apiErr.status >= 500 {
+		return false
+	}
+	switch apiErr.code {
+	case 1001, 10001, 1002, 1003:
+		return true
+	}
+	return false
+}
+
+func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (_ json.RawMessage, resultErr error) {
 	if ctx.Err() != nil {
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
@@ -1226,8 +1254,28 @@ func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string
 	if err != nil {
 		return nil, failure("internal_error", "cannot encode host HTTP request", 500)
 	}
+	var submit *scheduledSubmission
+	if path == cnDailyCheckinPath || path == intlReportPath {
+		submit, _ = ctx.Value(scheduledSubmissionKey{}).(*scheduledSubmission)
+	}
+	if submit != nil {
+		if err := submit.before(); err != nil {
+			return nil, err
+		}
+		submit.startedAt = time.Now()
+		defer func() {
+			if resultErr != nil && !dailySubmissionRejected(path, resultErr) {
+				submit.uncertain = true
+				// Do not expose this as a retryable API error to the existing
+				// daily action flow. The host may have sent the mutation.
+				resultErr = fmt.Errorf("scheduled daily submission outcome unknown: %w", resultErr)
+			}
+		}()
+	}
 	reply, err := call("host.http.do", rawReq)
-	if ctx.Err() != nil {
+	// Cancellation stops future requests, but must not erase an explicit
+	// response to a scheduled mutation the host already sent.
+	if submit == nil && ctx.Err() != nil {
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
 	if err != nil {

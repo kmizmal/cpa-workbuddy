@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -83,6 +84,39 @@ func hostAuthList(call func(string, []byte) ([]byte, error)) ([]hostAuthEntry, e
 		}
 	}
 	return out, nil
+}
+
+// hostAuthStillEnabled checks live host metadata without loading every account.
+// A host without the runtime lookup can still supply the existing list RPC.
+func hostAuthStillEnabled(call func(string, []byte) ([]byte, error), entry hostAuthEntry) (bool, error) {
+	matches := func(current hostAuthEntry) bool {
+		return !current.Disabled && current.AuthIndex == entry.AuthIndex && current.ID == entry.ID &&
+			(current.Provider == provider || current.Type == provider)
+	}
+	if call != nil {
+		raw, err := json.Marshal(struct {
+			AuthIndex string `json:"auth_index"`
+		}{AuthIndex: entry.AuthIndex})
+		if err != nil {
+			return false, failure("internal_error", "cannot encode host auth lookup", 500)
+		}
+		if reply, err := call("host.auth.get_runtime", raw); err == nil {
+			var envelope struct {
+				OK     bool `json:"ok"`
+				Result struct {
+					Auth hostAuthEntry `json:"auth"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(reply, &envelope) == nil && envelope.OK && envelope.Result.Auth.AuthIndex != "" {
+				return matches(envelope.Result.Auth), nil
+			}
+		}
+	}
+	entries, err := hostAuthList(call)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(entries, matches), nil
 }
 
 func hostAuthGet(call func(string, []byte) ([]byte, error), authIndex string) (hostAuthRecord, error) {

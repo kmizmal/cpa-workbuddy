@@ -429,7 +429,10 @@ int main(int argc, char **argv) {
     failed_call(&api, "auth-before-registration", "auth.identifier", (const uint8_t *)empty, 2, 0, "not_registered");
     failed_call(&api, "executor-before-registration", "executor.identifier", (const uint8_t *)empty, 2, 0, "not_registered");
 
-    buffer registration = call(&api, "plugin.register", "{\"config_yaml\":null,\"schema_version\":10}");
+    /* Encode "auto_checkin_enabled: false\n" for this login-only host. The
+     * scheduler's auth-list calls must not interleave with login buffer checks. */
+    const char *probe_config = "{\"schema_version\":10,\"config_yaml\":\"YXV0b19jaGVja2luX2VuYWJsZWQ6IGZhbHNlCg==\"}";
+    buffer registration = call(&api, "plugin.register", probe_config);
     document registered = parse(registration);
     int result = field(&registered, 0, "result");
     check(equals(&registered, field(&registered, result, "schema_version"), "10"), "registration schema must be 10");
@@ -513,7 +516,7 @@ int main(int argc, char **argv) {
     buffer quiesce = call(&api, "plugin.quiesce", "{}");
     api.free_buffer(quiesce.ptr, quiesce.len);
     failed_call(&api, "quiesced", "management.handle", (const uint8_t *)status_request, strlen(status_request), 0, "plugin_quiesced");
-    buffer reconfigure = call(&api, "plugin.reconfigure", "{\"schema_version\":10,\"config_yaml\":\"eDogMQo=\"}");
+    buffer reconfigure = call(&api, "plugin.reconfigure", probe_config);
     api.free_buffer(reconfigure.ptr, reconfigure.len);
     status = call(&api, "management.handle", status_request);
     api.free_buffer(status.ptr, status.len);
@@ -538,7 +541,7 @@ int main(int argc, char **argv) {
     host.call = NULL;
     host.free_buffer = NULL;
     check(init(&host, &api) == 0, "reinitializing after shutdown failed");
-    registration = call(&api, "plugin.register", "{\"schema_version\":10}");
+    registration = call(&api, "plugin.register", probe_config);
     failed_login(&api);
     api.shutdown();
     failed_call(&api, "direct-native-shutdown", "management.handle", NULL, 0, 0, "plugin_shutdown");
@@ -550,14 +553,14 @@ int main(int argc, char **argv) {
     host.host_ctx = &host_context;
     host.call = login_host_call;
     check(init(&host, &api) == 0, "initializing without host release failed");
-    registration = call(&api, "plugin.register", "{\"schema_version\":10}");
+    registration = call(&api, "plugin.register", probe_config);
     api.free_buffer(registration.ptr, registration.len);
     failed_login(&api);
     api.shutdown();
     host.call = NULL;
     host.free_buffer = login_host_free;
     check(init(&host, &api) == 0, "initializing without host call failed");
-    registration = call(&api, "plugin.register", "{\"schema_version\":10}");
+    registration = call(&api, "plugin.register", probe_config);
     api.free_buffer(registration.ptr, registration.len);
     failed_login(&api);
     api.shutdown();
@@ -566,7 +569,7 @@ int main(int argc, char **argv) {
     host.call = login_host_call;
     callback_mode = 8;
     check(init(&host, &api) == 0, "initializing concurrent shutdown probe failed");
-    registration = call(&api, "plugin.register", "{\"schema_version\":10}");
+    registration = call(&api, "plugin.register", probe_config);
     api.free_buffer(registration.ptr, registration.len);
     event_init(&callback_entered);
     event_init(&callback_continue);

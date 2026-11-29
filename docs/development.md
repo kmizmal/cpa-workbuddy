@@ -41,11 +41,13 @@ go run ./cmd/project --help
 
 插件由 CPA 加载，网络及凭证保存通过宿主契约。持久 provider 为 `workbuddy`，OAuth 入口为 `workbuddy` / `workbuddy-ai`；模型前缀默认为 `wb/` / `wb-ai/`（可通过 `cn_model_prefix` / `intl_model_prefix` 独立开关），AuthData.Prefix 留空。完整认证 ID 由站点、用户和企业作用域决定，可读文件名独立持久化；同身份重登从宿主记录复用名称。
 
-CPA Manager 负责凭证保存、安装、刷新及一次 401 恢复；插件同时实现 `QuotaProvider`（`quota.*`）、受 Management Key 保护的插件控制面接口与静态资源面板 `/panel`（未鉴权资源页仅承载静态前端，所有业务接口均经 `mgmt.Middleware()` 鉴权），并在内部维护受 `Service.Close()` 生命周期管理的每日 ±3 小时浮动自动签到/成长点亮调度器。
+CPA Manager 负责凭证保存、安装、刷新及一次 401 恢复；插件同时实现 `QuotaProvider`（`quota.*`）、受 Management Key 保护的插件控制面接口与静态资源面板 `/panel`（未鉴权资源页仅承载静态前端，所有业务接口均经 `mgmt.Middleware()` 鉴权），并在内部维护受 `Service.Close()` 生命周期管理的自动签到/成长点亮调度器：在每个基准日的 ±3 小时窗口内打乱账号并按时段抽签，使用单计时器串行执行；跨午夜的窗口以基准所在日期为准。
 
 ## 测试与提交
 
 优先运行覆盖改动的最窄检查，完成前运行一次完整 `quality`。CLI LSP 检查包含全部自有 Go 源码；新增测试关注消费者可见行为。验证使用命令行或隔离 headless，浏览器真实登录由用户操作。
+
+签到错峰的快速验证：`go test ./internal/workbuddy -run 'Test(ScheduledAccountSlots|SingleAccountCan|NextDailyWindow|AutomaticDailyActions|CNCheckinGlobalDailyBonus|Checkin401)' -count=1`。测试使用虚拟时钟及 CPA 回调夹具，不访问真实签到服务，覆盖 ±3 小时边界、跨午夜、多个账号间隔、窗口中新增账号、提交前停用、迟到成功与不确定响应、重新调度及已完成签到的重启保护。
 
 首次执行 `go run ./cmd/project bootstrap` 会将仓库的 Git hooks 路径配置为 `.githooks`。之后每次 `git commit` 都会自动运行 `.githooks/commit-msg`；不符合提交格式时提交会被拒绝。CI 仍会在远端再次检查整个 PR 的提交历史。
 

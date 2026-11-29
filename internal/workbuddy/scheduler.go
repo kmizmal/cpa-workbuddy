@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 )
 
@@ -72,94 +73,267 @@ func (s *Service) wakeScheduler() {
 	}
 }
 
-func (s *Service) runSchedulerLoop() {
-	var lastRunDate string
-	var scheduledAnchor string
-	var nextRun time.Time
+type scheduledIdentityState struct {
+	windowDay     string
+	submissionDay string
+}
 
-	recompute := func(now time.Time) {
+func (s *Service) runSchedulerLoop() {
+	var completedDay string
+	var nextAllowed time.Time
+	// Retain completed or uncertain submissions across a replan.
+	handled := make(map[string]scheduledIdentityState)
+	for s.execCtx.Err() == nil {
 		cfg := s.Config()
 		if !cfg.AutoCheckinEnabled {
-			nextRun = time.Time{}
-			scheduledAnchor = ""
-			s.schedMu.Lock()
-			s.schedState.Enabled = false
-			s.schedState.AnchorTime = cfg.AutoCheckinTime
-			s.schedState.JitterRange = "±3h"
-			s.schedState.NextRunAt = nil
-			s.schedMu.Unlock()
-			return
+			s.waitScheduledUntil(time.Time{}, time.Time{}, cfg)
+			continue
 		}
-		if nextRun.IsZero() || scheduledAnchor != cfg.AutoCheckinTime || !nextRun.After(now) {
-			nextRun = ComputeNextJitteredRun(now, cfg.AutoCheckinTime, lastRunDate, cryptoJitterOffset)
-			scheduledAnchor = cfg.AutoCheckinTime
+		window := nextDailyWindow(time.Now(), cfg.AutoCheckinTime, completedDay)
+		if !s.waitScheduledUntil(window.start, window.start, cfg) {
+			continue
 		}
-		nCopy := nextRun
-		s.schedMu.Lock()
-		s.schedState.Enabled = true
-		s.schedState.AnchorTime = cfg.AutoCheckinTime
-		s.schedState.JitterRange = "±3h"
-		s.schedState.NextRunAt = &nCopy
-		s.schedMu.Unlock()
-	}
-
-	recompute(time.Now())
-
-	for {
-		var timer *time.Timer
-		var timerCh <-chan time.Time
-		if !nextRun.IsZero() {
-			wait := max(time.Until(nextRun), time.Second)
-			timer = time.NewTimer(wait)
-			timerCh = timer.C
-		}
-
-		select {
-		case <-s.execCtx.Done():
-			if timer != nil {
-				timer.Stop()
+		if s.runScheduledWindow(window, cfg, handled, &nextAllowed) {
+			completedDay = window.day
+			today := time.Now().In(beijingLocation).Format(time.DateOnly)
+			for id, state := range handled {
+				if state.windowDay <= completedDay && state.submissionDay < today {
+					delete(handled, id)
+				}
 			}
-			return
-		case <-s.schedWake:
-			if timer != nil {
-				timer.Stop()
-			}
-			recompute(time.Now())
-		case <-timerCh:
-			now := time.Now()
-			cfg := s.Config()
-			if !cfg.AutoCheckinEnabled {
-				recompute(now)
-				continue
-			}
-
-			lastRunDate = now.Format("2006-01-02")
-			s.executeScheduledRun()
-			nextRun = time.Time{}
-			recompute(time.Now())
 		}
 	}
 }
 
-func (s *Service) executeScheduledRun() {
-	call := s.currentHostCall()
-	if call == nil {
-		return
+// waitScheduledUntil leaves an unchanged plan intact across unrelated wakes
+// (the host can rebind its callback on any runtime invocation).
+func (s *Service) waitScheduledUntil(at, nextRun time.Time, cfg PluginConfig) bool {
+	s.schedMu.Lock()
+	s.schedState.NextRunAt = nil
+	if !nextRun.IsZero() {
+		s.schedState.NextRunAt = &nextRun
+	}
+	s.schedMu.Unlock()
+	for s.execCtx.Err() == nil && s.sameSchedule(cfg) {
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if !at.IsZero() {
+			wait := time.Until(at)
+			if wait <= 0 {
+				return true
+			}
+			timer = time.NewTimer(wait)
+			timerCh = timer.C
+		}
+		select {
+		case <-s.execCtx.Done():
+		case <-s.schedWake:
+		case <-timerCh:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+	return false
+}
+
+func (s *Service) sameSchedule(cfg PluginConfig) bool {
+	current := s.Config()
+	return current.AutoCheckinEnabled == cfg.AutoCheckinEnabled && current.AutoCheckinTime == cfg.AutoCheckinTime
+}
+
+const scheduledAuthPollInterval = 5 * time.Minute
+
+type scheduledAccountOutcome int
+
+const (
+	scheduledSkipped scheduledAccountOutcome = iota
+	scheduledUnavailable
+	scheduledRan
+)
+
+func (s *Service) runScheduledWindow(window dailyWindow, cfg PluginConfig, handled map[string]scheduledIdentityState, nextAllowed *time.Time) (finished bool) {
+	var slots []scheduledAccount
+	var results []DailyActionResult
+	var listErr error
+	var gap time.Duration
+	missed := 0
+	known := make(map[[2]string]struct{})
+	nextPoll := window.start
+	defer func() {
+		if s.execCtx.Err() == nil && (finished || len(results) > 0) {
+			s.finishScheduledWindow(s.currentHostCall(), results, missed, listErr)
+		}
+	}()
+
+	for s.execCtx.Err() == nil && s.sameSchedule(cfg) {
+		now := time.Now()
+		if !now.Before(window.end) {
+			missed = len(slots)
+			return s.sameSchedule(cfg)
+		}
+		if !now.Before(nextPoll) {
+			var entries []hostAuthEntry
+			entries, listErr = hostAuthList(s.currentHostCall())
+			now = time.Now()
+			nextPoll = now.Add(scheduledAuthPollInterval)
+			if listErr == nil && now.Before(window.end) {
+				// A successful listing is not a freeze: accounts that appear
+				// later get slots without moving the existing appointments.
+				entries = slices.DeleteFunc(entries, func(entry hostAuthEntry) bool {
+					_, scheduled := known[scheduledCredentialKey(entry)]
+					return scheduled
+				})
+				start := maxTime(window.start, now)
+				added := planScheduledAccounts(entries, start, window.end, cryptoJitterOffset)
+				for _, slot := range added {
+					known[scheduledCredentialKey(slot.entry)] = struct{}{}
+				}
+				if gap == 0 && len(added) > 0 {
+					gap = max(time.Second, min(time.Minute, window.end.Sub(start)/time.Duration(len(added))/2))
+				}
+				slots = append(slots, added...)
+				if len(added) > 0 {
+					slices.SortStableFunc(slots, func(a, b scheduledAccount) int { return a.at.Compare(b.at) })
+				}
+			}
+		}
+
+		wake := earliestTime(nextPoll, window.end)
+		var nextRun time.Time
+		if len(slots) > 0 {
+			at := maxTime(slots[0].at, *nextAllowed)
+			if at.Before(window.end) {
+				nextRun = at
+				if !at.After(now) && now.Before(window.end) {
+					slot := slots[0]
+					slots = slots[1:]
+					res, outcome := s.executeScheduledAccount(s.currentHostCall(), slot.entry, window, cfg, handled)
+					if outcome == scheduledUnavailable {
+						delete(known, scheduledCredentialKey(slot.entry))
+					}
+					if outcome == scheduledRan || res.Outcome != "" {
+						results = append(results, res)
+						// Even overdue slots must not fire immediately after one another.
+						*nextAllowed = time.Now().Add(gap)
+					}
+					continue
+				}
+				wake = earliestTime(wake, at)
+			}
+		}
+		if !s.waitScheduledUntil(wake, nextRun, cfg) {
+			return false
+		}
+	}
+	return false
+}
+
+func scheduledCredentialKey(entry hostAuthEntry) [2]string {
+	return [2]string{entry.AuthIndex, entry.ID}
+}
+
+func (s *Service) executeScheduledAccount(call func(string, []byte) ([]byte, error), entry hostAuthEntry, window dailyWindow, cfg PluginConfig, handled map[string]scheduledIdentityState) (DailyActionResult, scheduledAccountOutcome) {
+	// Recheck eligibility using host state: an account can be disabled,
+	// removed or replaced while its slot is pending.
+	enabled, err := hostAuthStillEnabled(call, entry)
+	if err != nil {
+		return dailyActionLoadFailure(entry, err), scheduledRan
+	}
+	if !enabled {
+		return DailyActionResult{}, scheduledUnavailable
+	}
+	if !s.sameSchedule(cfg) || s.execCtx.Err() != nil || time.Now().After(window.end) {
+		return DailyActionResult{}, scheduledSkipped
+	}
+	rec, err := hostAuthGet(call, entry.AuthIndex)
+	if err != nil {
+		return dailyActionLoadFailure(entry, err), scheduledRan
+	}
+	state := handled[rec.Auth.ID]
+	today := time.Now().In(beijingLocation).Format(time.DateOnly)
+	if rec.Auth.Disabled || state.windowDay >= window.day || state.submissionDay == today || !s.sameSchedule(cfg) || s.execCtx.Err() != nil || time.Now().After(window.end) {
+		return DailyActionResult{}, scheduledSkipped
 	}
 
 	s.schedMu.Lock()
 	s.schedState.Running = true
 	s.schedMu.Unlock()
+	defer func() {
+		s.schedMu.Lock()
+		s.schedState.Running = false
+		s.schedMu.Unlock()
+	}()
+	ctx, cancel := context.WithDeadline(s.execCtx, earliestTime(time.Now().Add(3*time.Minute), window.end))
+	defer cancel()
+	canSend := func() bool {
+		return ctx.Err() == nil && s.sameSchedule(cfg) && time.Now().Before(window.end)
+	}
+	// A refresh or account lock can outlast the window or a config change.
+	guardedCall := func(method string, raw []byte) ([]byte, error) {
+		if method == "host.http.do" && !canSend() {
+			return nil, context.Canceled
+		}
+		return call(method, raw)
+	}
+	unavailable := false
+	submit := &scheduledSubmission{before: func() error {
+		if !canSend() {
+			return context.Canceled
+		}
+		enabled, err := hostAuthStillEnabled(call, entry)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			unavailable = true
+			return failure("account_unavailable", "scheduled credential is no longer enabled", 409)
+		}
+		if !canSend() {
+			return context.Canceled
+		}
+		return nil
+	}}
+	rec, err = s.ensureFreshCredential(ctx, "", guardedCall, rec)
+	if err != nil {
+		return dailyActionLoadFailure(entry, err), scheduledRan
+	}
+	res, ran := s.runDailyActionRecord(context.WithValue(ctx, scheduledSubmissionKey{}, submit), "", guardedCall, rec, "all")
+	confirmed := res.Outcome == "claimed" || res.Outcome == "done" || res.Outcome == "lit" || res.Outcome == "already_lit"
+	if confirmed || submit.uncertain {
+		state := scheduledIdentityState{windowDay: window.day}
+		// Use submission date, not response date: a synchronous host call
+		// can return after a deadline or after midnight.
+		if !submit.startedAt.IsZero() {
+			state.submissionDay = submit.startedAt.In(beijingLocation).Format(time.DateOnly)
+		}
+		handled[rec.Auth.ID] = state
+	}
+	if unavailable {
+		return res, scheduledUnavailable
+	}
+	if !ran {
+		return res, scheduledSkipped
+	}
+	return res, scheduledRan
+}
 
-	runCtx, cancel := context.WithTimeout(s.execCtx, 3*time.Minute)
-	results, err := s.RunAllDailyActions(runCtx, "", call, "all")
-	cancel()
-
+func (s *Service) finishScheduledWindow(call func(string, []byte) ([]byte, error), results []DailyActionResult, missed int, err error) {
 	finishedAt := time.Now().UTC()
-	summary := summarizeDailyResults(results, err)
-
+	summary := summarizeDailyResults(results, nil)
+	if err != nil && len(results) > 0 {
+		summary += "；最后一次检查账号失败: " + err.Error()
+	} else if err != nil {
+		summary = summarizeDailyResults(results, err)
+	}
+	if missed > 0 {
+		if len(results) == 0 {
+			summary = fmt.Sprintf("窗口已结束，未执行 %d 个账号", missed)
+		} else {
+			summary += fmt.Sprintf("，窗口结束未执行 %d", missed)
+		}
+	}
 	s.schedMu.Lock()
-	s.schedState.Running = false
 	s.schedState.LastRunAt = &finishedAt
 	s.schedState.LastRunSummary = summary
 	s.schedMu.Unlock()
@@ -167,7 +341,24 @@ func (s *Service) executeScheduledRun() {
 	emitHostLog(call, "", "info", "WorkBuddy daily scheduled check-in/bonus finished", map[string]any{
 		"summary": summary,
 		"count":   len(results),
+		"missed":  missed,
 	})
+}
+
+func earliestTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func maxTime(first time.Time, others ...time.Time) time.Time {
+	for _, other := range others {
+		if other.After(first) {
+			first = other
+		}
+	}
+	return first
 }
 
 func summarizeDailyResults(results []DailyActionResult, err error) string {
