@@ -1203,7 +1203,33 @@ func dailyActionLoadFailure(entry hostAuthEntry, err error) DailyActionResult {
 	}
 }
 
-func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (json.RawMessage, error) {
+type scheduledSubmissionKey struct{}
+
+type scheduledSubmission struct {
+	before    func() error
+	startedAt time.Time
+	uncertain bool
+}
+
+func dailySubmissionRejected(path string, err error) bool {
+	apiErr, ok := err.(*apiCallError)
+	if !ok || apiErr.unreadable {
+		return false
+	}
+	if apiErr.invalidToken || apiErr.status == http.StatusUnauthorized {
+		return true
+	}
+	if path != cnDailyCheckinPath || apiErr.status >= 500 {
+		return false
+	}
+	switch apiErr.code {
+	case 1001, 10001, 1002, 1003:
+		return true
+	}
+	return false
+}
+
+func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (_ json.RawMessage, resultErr error) {
 	if ctx.Err() != nil {
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
@@ -1228,8 +1254,28 @@ func callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string
 	if err != nil {
 		return nil, failure("internal_error", "cannot encode host HTTP request", 500)
 	}
+	var submit *scheduledSubmission
+	if path == cnDailyCheckinPath || path == intlReportPath {
+		submit, _ = ctx.Value(scheduledSubmissionKey{}).(*scheduledSubmission)
+	}
+	if submit != nil {
+		if err := submit.before(); err != nil {
+			return nil, err
+		}
+		submit.startedAt = time.Now()
+		defer func() {
+			if resultErr != nil && !dailySubmissionRejected(path, resultErr) {
+				submit.uncertain = true
+				// Do not expose this as a retryable API error to the existing
+				// daily action flow. The host may have sent the mutation.
+				resultErr = fmt.Errorf("scheduled daily submission outcome unknown: %w", resultErr)
+			}
+		}()
+	}
 	reply, err := call("host.http.do", rawReq)
-	if ctx.Err() != nil {
+	// Cancellation stops future requests, but must not erase an explicit
+	// response to a scheduled mutation the host already sent.
+	if submit == nil && ctx.Err() != nil {
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -111,14 +112,14 @@ func TestAutomaticDailyActionsDeduplicateAliasesAndRollOver(t *testing.T) {
 		h := newFakeHostHarness(t, []workbuddy.AuthData{auth, auth})
 		// Host IDs and indexes may differ even when stored identity is equal.
 		h.files[1]["id"] = "another-host-id"
-		var probes, submissions int
+		var probes, submissions atomic.Int64
 		h.handler = func(_, reqURL string, _ []byte) (int, []byte) {
 			switch {
 			case strings.HasSuffix(reqURL, "/checkin-activity-status"):
-				probes++
+				probes.Add(1)
 				return 200, []byte(`{"code":0,"data":{"active":true}}`)
 			case strings.HasSuffix(reqURL, "/daily-checkin"):
-				submissions++
+				submissions.Add(1)
 				return 200, []byte(`{"code":0,"data":{"credit":100}}`)
 			default:
 				return 404, []byte(`{}`)
@@ -127,7 +128,7 @@ func TestAutomaticDailyActionsDeduplicateAliasesAndRollOver(t *testing.T) {
 		s.EnsureScheduler(h.call)
 		time.Sleep(9 * time.Hour)
 		synctest.Wait()
-		if probes != 1 || submissions != 1 {
+		if probes, submissions := probes.Load(), submissions.Load(); probes != 1 || submissions != 1 {
 			t.Fatalf("first slot: got %d checks and %d submissions; want 1, 1", probes, submissions)
 		}
 		cfg := s.Config()
@@ -146,12 +147,12 @@ func TestAutomaticDailyActionsDeduplicateAliasesAndRollOver(t *testing.T) {
 		}
 		time.Sleep(4*time.Hour + time.Second)
 		synctest.Wait()
-		if probes != 1 || submissions != 1 {
+		if probes, submissions := probes.Load(), submissions.Load(); probes != 1 || submissions != 1 {
 			t.Fatalf("rescheduled same day: got %d checks and %d submissions; want 1, 1", probes, submissions)
 		}
 		time.Sleep(24 * time.Hour)
 		synctest.Wait()
-		if probes != 2 || submissions != 2 {
+		if probes, submissions := probes.Load(), submissions.Load(); probes != 2 || submissions != 2 {
 			t.Errorf("following day: got %d checks and %d submissions; want 2, 2", probes, submissions)
 		}
 	})
@@ -176,9 +177,11 @@ func TestAutomaticDailyActionsRespectAccountsDisabledAfterPlanning(t *testing.T)
 		s.EnsureScheduler(h.call)
 		time.Sleep(6 * time.Hour)
 		synctest.Wait()
+		h.mu.Lock()
 		for _, entry := range h.files {
 			entry["disabled"] = true
 		}
+		h.mu.Unlock()
 		time.Sleep(6*time.Hour + time.Second)
 		synctest.Wait()
 		if probes != 0 {

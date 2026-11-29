@@ -18,6 +18,8 @@ func TestAutomaticDailyActionsWaitForAccountsDuringWindow(t *testing.T) {
 			files := h.files
 			h.files = nil
 			h.callOverride = func(method string) ([]byte, error, bool) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
 				if failFirstList && method == "host.auth.list" && len(h.files) == 0 {
 					return []byte(`{"ok":false,"error":{"message":"auth still loading"}}`), nil, true
 				}
@@ -30,7 +32,9 @@ func TestAutomaticDailyActionsWaitForAccountsDuringWindow(t *testing.T) {
 			s.EnsureScheduler(h.call)
 			time.Sleep(6*time.Hour + time.Minute)
 			synctest.Wait()
+			h.mu.Lock()
 			h.files = files
+			h.mu.Unlock()
 			time.Sleep(6 * time.Hour)
 			synctest.Wait()
 			if submissions != 1 {

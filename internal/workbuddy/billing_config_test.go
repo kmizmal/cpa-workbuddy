@@ -203,9 +203,8 @@ func (h *fakeHostHarness) call(method string, raw []byte) ([]byte, error) {
 	switch method {
 	case "host.auth.list":
 		h.mu.Lock()
-		files := slices.Clone(h.files)
-		h.mu.Unlock()
-		return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"files": files}})
+		defer h.mu.Unlock()
+		return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"files": h.files}})
 	case "host.auth.get_runtime":
 		var req struct {
 			AuthIndex string `json:"auth_index"`

@@ -47,7 +47,7 @@ CPA Manager 负责凭证保存、安装、刷新及一次 401 恢复；插件同
 
 优先运行覆盖改动的最窄检查，完成前运行一次完整 `quality`。CLI LSP 检查包含全部自有 Go 源码；新增测试关注消费者可见行为。验证使用命令行或隔离 headless，浏览器真实登录由用户操作。
 
-签到错峰的快速验证：`go test ./internal/workbuddy -run 'Test(ScheduledAccountSlots|SingleAccountCan|NextDailyWindow|AutomaticDailyActions|CNCheckinGlobalDailyBonus|Checkin401)' -count=1`。测试使用虚拟时钟及 CPA 回调夹具，不访问真实签到服务，覆盖 ±3 小时边界、跨午夜、多个账号间隔、禁用/重新调度、重复凭证和已完成签到的重启保护。
+签到错峰的快速验证：`go test ./internal/workbuddy -run 'Test(ScheduledAccountSlots|SingleAccountCan|NextDailyWindow|AutomaticDailyActions|CNCheckinGlobalDailyBonus|Checkin401)' -count=1`。测试使用虚拟时钟及 CPA 回调夹具，不访问真实签到服务，覆盖 ±3 小时边界、跨午夜、多个账号间隔、窗口中新增账号、提交前停用、迟到成功与不确定响应、重新调度及已完成签到的重启保护。
 
 首次执行 `go run ./cmd/project bootstrap` 会将仓库的 Git hooks 路径配置为 `.githooks`。之后每次 `git commit` 都会自动运行 `.githooks/commit-msg`；不符合提交格式时提交会被拒绝。CI 仍会在远端再次检查整个 PR 的提交历史。
 
