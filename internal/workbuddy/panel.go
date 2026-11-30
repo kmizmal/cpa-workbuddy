@@ -79,9 +79,14 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 	}
 	defer finish()
 	call = s.bindHostCall(call)
+	const base = "/v0/management/plugins/cpa-workbuddy"
+	const resBase = "/v0/resource/plugins/cpa-workbuddy"
 	traceID := managementTraceID()
 	defer func() {
 		if path == "/panel" || path == "/v0/resource/plugins/cpa-workbuddy/panel" {
+			return
+		}
+		if path != base && !strings.HasPrefix(path, base+"/") {
 			return
 		}
 		status := result.StatusCode
@@ -101,9 +106,6 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 			"trace_id": traceID,
 		})
 	}()
-
-	const base = "/v0/management/plugins/cpa-workbuddy"
-	const resBase = "/v0/resource/plugins/cpa-workbuddy"
 
 	switch {
 	case method == http.MethodGet && (path == resBase+"/panel" || path == "/panel"):

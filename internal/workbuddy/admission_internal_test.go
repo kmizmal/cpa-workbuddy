@@ -126,7 +126,7 @@ func TestAdmissionCapacityFailsNewScopesClosed(t *testing.T) {
 	cfg := admissionConfig()
 	cfg.AdmissionMaxKeys = 256
 	keys := make([]string, 0, 260)
-	for i := 0; i < 260; i++ {
+	for i := range 260 {
 		keys = append(keys, "scope-"+string(rune('a'+i%26))+string(rune('a'+i/26)))
 	}
 	if err := a.reserveKeys(cfg, keys...); detailCode(t, err) != "local_capacity_exhausted" {

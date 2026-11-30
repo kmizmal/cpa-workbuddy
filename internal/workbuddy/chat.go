@@ -207,7 +207,7 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 		var readErr error
 		complete := false
 		const maxErrorReads = 128
-		for reads := 0; reads < maxErrorReads; reads++ {
+		for range maxErrorReads {
 			chunk, done, err := lease.read(ctx)
 			if err != nil {
 				readErr = err

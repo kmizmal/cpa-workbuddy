@@ -18,7 +18,7 @@ func newAdmission() *admission {
 	return &admission{windows: make(map[string][]time.Time), running: make(map[string]int), polls: make(map[string]time.Time)}
 }
 
-func (a *admission) prune(key string, now time.Time, cutoff time.Time) []time.Time {
+func (a *admission) prune(key string, cutoff time.Time) []time.Time {
 	values := a.windows[key]
 	first := 0
 	for first < len(values) && !values[first].After(cutoff) {
@@ -36,17 +36,11 @@ func (a *admission) prune(key string, now time.Time, cutoff time.Time) []time.Ti
 }
 
 func (a *admission) count(key string, now time.Time, window time.Duration) int {
-	return len(a.prune(key, now, now.Add(-window)))
+	return len(a.prune(key, now.Add(-window)))
 }
 
 func (a *admission) charge(key string, now time.Time) {
 	a.windows[key] = append(a.windows[key], now)
-}
-
-func (a *admission) remove(key string) {
-	delete(a.windows, key)
-	delete(a.running, key)
-	delete(a.polls, key)
 }
 
 // admitChat atomically charges the applicable dimensions. Session quotas are
@@ -70,7 +64,7 @@ func (a *admission) reserveKeys(cfg PluginConfig, keys ...string) error {
 
 func (a *admission) pruneStale(now time.Time) {
 	for key := range a.windows {
-		a.prune(key, now, now.Add(-time.Hour))
+		a.prune(key, now.Add(-time.Hour))
 	}
 }
 

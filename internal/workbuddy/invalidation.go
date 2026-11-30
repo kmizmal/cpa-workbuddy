@@ -13,7 +13,7 @@ func bearerChallengeError(value string) string {
 	if !found || !strings.EqualFold(scheme, "Bearer") {
 		return ""
 	}
-	for _, part := range strings.Split(rest, ",") {
+	for part := range strings.SplitSeq(rest, ",") {
 		key, raw, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok || !strings.EqualFold(strings.TrimSpace(key), "error") {
 			continue
