@@ -130,7 +130,7 @@ func TestAutomaticDailyActionsAmbiguousSubmissionSurvivesMidnightReplan(t *testi
 		midnight := schedulerTestMidnight()
 		s := newSchedulerService(t)
 		defer s.Close()
-		if err := s.Reconfigure([]byte("auto_checkin_enabled: true\nauto_checkin_time: '23:00'\n")); err != nil {
+		if err := s.Reconfigure([]byte(schedulerTestScope + "auto_checkin_time: '23:00'\n")); err != nil {
 			t.Fatal(err)
 		}
 		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", "")})
@@ -153,7 +153,7 @@ func TestAutomaticDailyActionsAmbiguousSubmissionSurvivesMidnightReplan(t *testi
 			t.Fatal("no submission in the previous anchor's active window")
 		}
 		synctest.Wait()
-		if err := s.Reconfigure([]byte("auto_checkin_enabled: true\nauto_checkin_time: '00:30'\n")); err != nil {
+		if err := s.Reconfigure([]byte(schedulerTestScope + "auto_checkin_time: '00:30'\n")); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Until(midnight.Add(3*time.Hour + 31*time.Minute)))

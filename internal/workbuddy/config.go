@@ -23,10 +23,11 @@ const ConfigPathEnv = "CPA_WORKBUDDY_CONFIG_PATH"
 // PluginConfig holds plugin-level runtime settings configured under
 // plugins.configs.cpa-workbuddy or the embedded control panel.
 type PluginConfig struct {
-	CNModelPrefix      bool   `json:"cn_model_prefix" yaml:"cn_model_prefix"`
-	IntlModelPrefix    bool   `json:"intl_model_prefix" yaml:"intl_model_prefix"`
-	AutoCheckinEnabled bool   `json:"auto_checkin_enabled" yaml:"auto_checkin_enabled"`
-	AutoCheckinTime    string `json:"auto_checkin_time" yaml:"auto_checkin_time"`
+	CNModelPrefix      bool     `json:"cn_model_prefix" yaml:"cn_model_prefix"`
+	IntlModelPrefix    bool     `json:"intl_model_prefix" yaml:"intl_model_prefix"`
+	AutoCheckinEnabled bool     `json:"auto_checkin_enabled" yaml:"auto_checkin_enabled"`
+	AutoCheckinTime    string   `json:"auto_checkin_time" yaml:"auto_checkin_time"`
+	AutoCheckinAuths   []string `json:"auto_checkin_auths" yaml:"auto_checkin_auths"`
 
 	ChatGlobalConcurrency  int `json:"chat_global_concurrency" yaml:"chat_global_concurrency"`
 	ChatAuthConcurrency    int `json:"chat_auth_concurrency" yaml:"chat_auth_concurrency"`
@@ -92,7 +93,7 @@ func ConfigFields() []ConfigField {
 			Name:        "auto_checkin_enabled",
 			Type:        "boolean",
 			Default:     false,
-			Description: "Enable daily scheduled check-in (CN) and growth bonus report (Global); off by default",
+			Description: "Enable daily scheduled check-in (CN) and growth bonus report (Global) for auto_checkin_auths; off by default",
 		},
 		{
 			Name:        "auto_checkin_time",
@@ -109,6 +110,7 @@ func ConfigFields() []ConfigField {
 func AllConfigFields() []ConfigField {
 	fields := ConfigFields()
 	return append(fields,
+		ConfigField{Name: "auto_checkin_auths", Type: "string", Description: "Explicit auth_index list allowed for daily automatic writes; empty pauses automatic scheduling"},
 		ConfigField{Name: "chat_global_concurrency", Type: "number", Default: 8, Description: "Maximum concurrent chats per plugin instance"},
 		ConfigField{Name: "chat_auth_concurrency", Type: "number", Default: 2, Description: "Maximum concurrent chats per account"},
 		ConfigField{Name: "chat_global_per_hour", Type: "number", Default: 240, Description: "Hourly chat admission budget per instance"},
@@ -144,6 +146,26 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 		return PluginConfig{}, err
 	}
 	cfg.AutoCheckinTime = fmt.Sprintf("%02d:%02d", hour, minute)
+	if len(cfg.AutoCheckinAuths) > 100 {
+		return PluginConfig{}, failure("invalid_config", "auto_checkin_auths must contain at most 100 accounts", 400)
+	}
+	seenAuths := make(map[string]struct{}, len(cfg.AutoCheckinAuths))
+	var auths []string
+	for _, raw := range cfg.AutoCheckinAuths {
+		auth := strings.TrimSpace(raw)
+		if auth == "" {
+			continue
+		}
+		if len(auth) > 256 || strings.ContainsAny(auth, "\r\n\x00") {
+			return PluginConfig{}, failure("invalid_config", "auto_checkin_auths contains an invalid account reference", 400)
+		}
+		if _, exists := seenAuths[auth]; exists {
+			continue
+		}
+		seenAuths[auth] = struct{}{}
+		auths = append(auths, auth)
+	}
+	cfg.AutoCheckinAuths = auths
 	for _, field := range []struct {
 		name     string
 		value    int

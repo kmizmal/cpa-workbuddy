@@ -18,6 +18,8 @@ type SchedulerStatus struct {
 	LastRunAt      *time.Time `json:"last_run_at,omitempty"`
 	LastRunSummary string     `json:"last_run_summary,omitempty"`
 	Running        bool       `json:"running"`
+	ScopeRequired  bool       `json:"scope_required,omitempty"`
+	PausedReason   string     `json:"paused_reason,omitempty"`
 }
 
 // EnsureScheduler starts the lifecycle-owned daily scheduler once a host callback is bound.
@@ -57,7 +59,12 @@ func (s *Service) SchedulerSnapshot() SchedulerStatus {
 	s.schedMu.Lock()
 	defer s.schedMu.Unlock()
 	st := s.schedState
-	st.Enabled = cfg.AutoCheckinEnabled
+	st.Enabled = cfg.AutoCheckinEnabled && len(cfg.AutoCheckinAuths) > 0
+	st.ScopeRequired = cfg.AutoCheckinEnabled && len(cfg.AutoCheckinAuths) == 0
+	st.PausedReason = ""
+	if st.ScopeRequired {
+		st.PausedReason = "auto_checkin_scope_required"
+	}
 	st.AnchorTime = cfg.AutoCheckinTime
 	st.JitterRange = "±3h"
 	return st
@@ -85,7 +92,7 @@ func (s *Service) runSchedulerLoop() {
 	handled := make(map[string]scheduledIdentityState)
 	for s.execCtx.Err() == nil {
 		cfg := s.Config()
-		if !cfg.AutoCheckinEnabled {
+		if !cfg.AutoCheckinEnabled || len(cfg.AutoCheckinAuths) == 0 {
 			s.waitScheduledUntil(time.Time{}, time.Time{}, cfg)
 			continue
 		}
@@ -139,7 +146,7 @@ func (s *Service) waitScheduledUntil(at, nextRun time.Time, cfg PluginConfig) bo
 
 func (s *Service) sameSchedule(cfg PluginConfig) bool {
 	current := s.Config()
-	return current.AutoCheckinEnabled == cfg.AutoCheckinEnabled && current.AutoCheckinTime == cfg.AutoCheckinTime
+	return current.AutoCheckinEnabled == cfg.AutoCheckinEnabled && current.AutoCheckinTime == cfg.AutoCheckinTime && slices.Equal(current.AutoCheckinAuths, cfg.AutoCheckinAuths)
 }
 
 const scheduledAuthPollInterval = 5 * time.Minute
@@ -178,8 +185,9 @@ func (s *Service) runScheduledWindow(window dailyWindow, cfg PluginConfig, handl
 			now = time.Now()
 			nextPoll = now.Add(scheduledAuthPollInterval)
 			if listErr == nil && now.Before(window.end) {
-				// A successful listing is not a freeze: accounts that appear
-				// later get slots without moving the existing appointments.
+				entries = filterScheduledEntries(entries, cfg.AutoCheckinAuths)
+				// A successful listing is not a freeze: scoped accounts that
+				// appear later get slots without moving existing appointments.
 				entries = slices.DeleteFunc(entries, func(entry hostAuthEntry) bool {
 					_, scheduled := known[scheduledCredentialKey(entry)]
 					return scheduled
@@ -231,6 +239,22 @@ func (s *Service) runScheduledWindow(window dailyWindow, cfg PluginConfig, handl
 
 func scheduledCredentialKey(entry hostAuthEntry) [2]string {
 	return [2]string{entry.AuthIndex, entry.ID}
+}
+
+// filterScheduledEntries keeps only explicitly authorized account references.
+// Accounts created later are never admitted merely because the schedule is on.
+func filterScheduledEntries(entries []hostAuthEntry, allowed []string) []hostAuthEntry {
+	if len(allowed) == 0 {
+		return nil
+	}
+	scope := make(map[string]struct{}, len(allowed))
+	for _, authIndex := range allowed {
+		scope[authIndex] = struct{}{}
+	}
+	return slices.DeleteFunc(entries, func(entry hostAuthEntry) bool {
+		_, ok := scope[entry.AuthIndex]
+		return !ok
+	})
 }
 
 func (s *Service) executeScheduledAccount(call func(string, []byte) ([]byte, error), entry hostAuthEntry, window dailyWindow, cfg PluginConfig, handled map[string]scheduledIdentityState) (DailyActionResult, scheduledAccountOutcome) {

@@ -190,10 +190,12 @@ func TestAutomaticDailyActionsRespectAccountsDisabledAfterPlanning(t *testing.T)
 	})
 }
 
+const schedulerTestScope = "auto_checkin_enabled: true\nauto_checkin_auths:\n  - workbuddy-a\n  - workbuddy-b\n  - workbuddy-c\n  - workbuddy-d\n  - workbuddy-ai-a\n  - workbuddy-ai-b\n  - workbuddy-ai-c\n  - workbuddy-ai-d\n"
+
 func newSchedulerService(t *testing.T) *workbuddy.Service {
 	t.Helper()
 	s := workbuddy.New()
-	if err := s.Reconfigure([]byte("auto_checkin_enabled: true\n")); err != nil {
+	if err := s.Reconfigure([]byte(schedulerTestScope)); err != nil {
 		s.Close()
 		t.Fatal(err)
 	}

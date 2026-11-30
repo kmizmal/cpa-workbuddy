@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -129,7 +130,7 @@ func TestStandaloneJSONConfigPersistence(t *testing.T) {
 	// New service instance loads persisted JSON config on startup.
 	s2 := workbuddy.New()
 	defer s2.Close()
-	if got := s2.Config(); got != want {
+	if got := s2.Config(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("reloaded config mismatch: got %+v, want %+v", got, want)
 	}
 
@@ -137,7 +138,7 @@ func TestStandaloneJSONConfigPersistence(t *testing.T) {
 	if err := s2.Reconfigure([]byte("cn_model_prefix: true\nauto_checkin_time: \"10:15\"\n")); err != nil {
 		t.Fatalf("Reconfigure failed: %v", err)
 	}
-	if got := s2.Config(); got != want {
+	if got := s2.Config(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Reconfigure should preserve persisted JSON config: got %+v, want %+v", got, want)
 	}
 }

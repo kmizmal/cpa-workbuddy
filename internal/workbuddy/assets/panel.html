@@ -3351,6 +3351,16 @@
                 </div>
               </div>
 
+              <div class="field-row">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgAutoAuths">自动执行账号 (auth_index)</label>
+                  <span class="field-hint">逗号分隔；留空时自动调度保持暂停，新增账号不会被自动纳入</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgAutoAuths" class="cp-input" placeholder="workbuddy-a, workbuddy-b" oninput="onConfigFormInput()">
+                </div>
+              </div>
+
               <div class="field-row full-width">
                 <div class="field-copy">
                   <span class="field-title">24 小时触发窗口与调度状态</span>
@@ -4929,7 +4939,8 @@
         cn_model_prefix: el("cfgCnPrefix").checked,
         intl_model_prefix: el("cfgIntlPrefix").checked,
         auto_checkin_enabled: el("cfgAutoEnabled").checked,
-        auto_checkin_time: el("cfgAnchorTime").value.trim()
+        auto_checkin_time: el("cfgAnchorTime").value.trim(),
+        auto_checkin_auths: el("cfgAutoAuths").value.split(",").map(x => x.trim()).filter(Boolean)
       };
     }
 
@@ -4939,13 +4950,15 @@
       const ruler = el("scheduleRuler");
       if (ruler) ruler.classList.toggle("is-paused", !cur.auto_checkin_enabled);
       const validTime = updateWindowPreview(cur.auto_checkin_time);
+      const validScope = !cur.auto_checkin_enabled || cur.auto_checkin_auths.length > 0;
       const dirty = !savedConfigSnapshot ||
         cur.cn_model_prefix !== savedConfigSnapshot.cn_model_prefix ||
         cur.intl_model_prefix !== savedConfigSnapshot.intl_model_prefix ||
         cur.auto_checkin_enabled !== savedConfigSnapshot.auto_checkin_enabled ||
-        cur.auto_checkin_time !== savedConfigSnapshot.auto_checkin_time;
+        cur.auto_checkin_time !== savedConfigSnapshot.auto_checkin_time ||
+        JSON.stringify(cur.auto_checkin_auths) !== JSON.stringify(savedConfigSnapshot.auto_checkin_auths);
       el("btnResetConfig").disabled = !dirty;
-      el("btnSaveConfig").disabled = !dirty || !validTime;
+      el("btnSaveConfig").disabled = !dirty || !validTime || !validScope;
 
       const dot = el("configTabDirtyDot");
       if (dot) {
@@ -4958,6 +4971,9 @@
       if (statusEl) {
         if (!validTime) {
           statusEl.textContent = "时间格式无效";
+          statusEl.className = "floating-bar-status is-error";
+        } else if (!validScope) {
+          statusEl.textContent = "开启自动执行需至少填写一个 auth_index";
           statusEl.className = "floating-bar-status is-error";
         } else if (dirty) {
           statusEl.textContent = "有未保存更改";
@@ -4975,12 +4991,14 @@
         cn_model_prefix: !!cfg.cn_model_prefix,
         intl_model_prefix: !!cfg.intl_model_prefix,
         auto_checkin_enabled: !!cfg.auto_checkin_enabled,
-        auto_checkin_time: cfg.auto_checkin_time || "09:00"
+        auto_checkin_time: cfg.auto_checkin_time || "09:00",
+        auto_checkin_auths: Array.isArray(cfg.auto_checkin_auths) ? cfg.auto_checkin_auths.slice() : []
       };
       el("cfgCnPrefix").checked = savedConfigSnapshot.cn_model_prefix;
       el("cfgIntlPrefix").checked = savedConfigSnapshot.intl_model_prefix;
       el("cfgAutoEnabled").checked = savedConfigSnapshot.auto_checkin_enabled;
       el("cfgAnchorTime").value = savedConfigSnapshot.auto_checkin_time;
+      el("cfgAutoAuths").value = savedConfigSnapshot.auto_checkin_auths.join(", ");
       el("prefixWarningBanner").hidden = savedConfigSnapshot.cn_model_prefix || savedConfigSnapshot.intl_model_prefix;
       onConfigFormInput();
 
@@ -4994,7 +5012,7 @@
         if (hintEl) {
           hintEl.textContent = scheduler.enabled
             ? `基准 ${savedConfigSnapshot.auto_checkin_time} · 点击配置 →`
-            : "已暂停自动执行 · 点击开启 →";
+            : (scheduler.scope_required ? "自动调度已暂停：请配置自动执行账号 →" : "已暂停自动执行 · 点击开启 →");
         }
         el("valLastRun").textContent = lastText;
         el("cfgSchedulerDetail").textContent = `下次调度（窗口开启或下个账号）：${nextText} · 上次结果：${lastText}`;
