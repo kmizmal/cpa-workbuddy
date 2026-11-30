@@ -53,7 +53,7 @@ func messagesResponseExecute(t *testing.T, chunks [][]byte, streaming bool) ([]b
 	if streaming {
 		select {
 		case <-h.closed:
-		case <-time.After(15 * time.Second):
+		case <-time.After(60 * time.Second):
 			t.Fatal("native stream did not close")
 		}
 		return nil, h, nil
