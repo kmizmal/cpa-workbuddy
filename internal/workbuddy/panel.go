@@ -4,6 +4,8 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -70,13 +72,35 @@ type ManagementResult struct {
 }
 
 // HandleManagement dispatches plugin-owned management and resource HTTP requests.
-func (s *Service) HandleManagement(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), method, path string, query url.Values, body []byte, pluginVersion string) (ManagementResult, error) {
+func (s *Service) HandleManagement(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), method, path string, query url.Values, body []byte, pluginVersion string) (result ManagementResult, retErr error) {
 	ctx, finish, err := s.begin(ctx, 0)
 	if err != nil {
 		return ManagementResult{}, err
 	}
 	defer finish()
 	call = s.bindHostCall(call)
+	traceID := managementTraceID()
+	defer func() {
+		if path == "/panel" || path == "/v0/resource/plugins/cpa-workbuddy/panel" {
+			return
+		}
+		status := result.StatusCode
+		outcome := "ok"
+		if retErr != nil {
+			outcome = "error"
+			if detail, ok := errors.AsType[*Error](retErr); ok && detail.HTTPStatus != 0 {
+				status = detail.HTTPStatus
+			}
+		}
+		emitHostLog(call, callbackID, "info", "WorkBuddy management operation", map[string]any{
+			"category": managementCategory(path),
+			"method":   method,
+			"selected": managementSelectedCount(body),
+			"result":   outcome,
+			"status":   status,
+			"trace_id": traceID,
+		})
+	}()
 
 	const base = "/v0/management/plugins/cpa-workbuddy"
 	const resBase = "/v0/resource/plugins/cpa-workbuddy"
@@ -507,4 +531,39 @@ func (s *Service) fetchAccountModels(ctx context.Context, callbackID string, cal
 		Source:     "live",
 		Models:     models,
 	}, nil
+}
+
+func managementTraceID() string {
+	return fmt.Sprintf("mgmt-%x", time.Now().UnixNano())
+}
+
+func managementCategory(path string) string {
+	const base = "/v0/management/plugins/cpa-workbuddy"
+	value := strings.TrimPrefix(path, base)
+	if value == "" {
+		return "root"
+	}
+	return strings.Trim(value, "/")
+}
+
+// managementSelectedCount records only the selected cardinality, never account
+// identifiers. Unknown or oversized bodies are reported as zero.
+func managementSelectedCount(body []byte) int {
+	if len(body) == 0 || len(body) > 1<<20 {
+		return 0
+	}
+	var value struct {
+		AuthIndex   string            `json:"auth_index"`
+		AuthIndexes []json.RawMessage `json:"auth_indexes"`
+	}
+	if json.Unmarshal(body, &value) != nil {
+		return 0
+	}
+	if len(value.AuthIndexes) > 0 {
+		return len(value.AuthIndexes)
+	}
+	if strings.TrimSpace(value.AuthIndex) != "" {
+		return 1
+	}
+	return 0
 }
