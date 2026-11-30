@@ -194,5 +194,5 @@ func writeLedgerUnavailable() *Error {
 }
 
 func writeLedgerKey(authID, action string, now time.Time) string {
-	return authID + "|" + action + "|" + now.Format("2006-01-02")
+	return authID + "|" + action + "|" + now.In(beijingLocation).Format(time.DateOnly)
 }

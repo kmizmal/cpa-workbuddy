@@ -57,15 +57,9 @@ func newRiskState(configPath string) *riskState {
 	r.path = path
 	r.doc, r.file, err = readRiskDocument(path)
 	if err != nil {
-		// A never-configured installation has no state to lose. Once the
-		// plugin config exists, a missing state file is treated as an
-		// unverified upgrade and blocks outbound credential use.
-		if errors.Is(err, os.ErrNotExist) {
-			if _, configErr := os.Lstat(configPath); errors.Is(configErr, os.ErrNotExist) {
-				r.path = ""
-				return r
-			}
-		}
+		// A missing or unreadable state file is never treated as a fresh
+		// installation. Deployment must explicitly initialize it so that an
+		// upgrade with a lost safety file cannot silently regain access.
 		r.bad = true
 		return r
 	}

@@ -11,6 +11,16 @@ import (
 	"cpa-workbuddy/internal/workbuddy"
 )
 
+func writeEmptyRiskState(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "risk-state.json"), []byte(`{"version":1,"accounts":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestChatRiskRestrictionSurvivesRestartAndIsScopeBound(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(workbuddy.ConfigPathEnv, filepath.Join(dir, "config.json"))

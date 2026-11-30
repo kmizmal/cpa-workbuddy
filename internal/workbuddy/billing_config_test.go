@@ -18,7 +18,9 @@ import (
 )
 
 func TestConfigYAMLAndOptionAModelPrefixRouting(t *testing.T) {
-	t.Setenv(workbuddy.ConfigPathEnv, filepath.Join(t.TempDir(), "config.json"))
+	dir := t.TempDir()
+	t.Setenv(workbuddy.ConfigPathEnv, filepath.Join(dir, "config.json"))
+	writeEmptyRiskState(t, dir)
 	s := workbuddy.New()
 	defer s.Close()
 

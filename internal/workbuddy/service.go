@@ -311,14 +311,14 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 	if err != nil {
 		return nil, err
 	}
-	if err := s.admission.admitLoginStart(s.Config(), time.Now()); err != nil {
-		return nil, err
-	}
 	s.mu.Lock()
 	full := len(s.sessions) >= maxSessions
 	s.mu.Unlock()
 	if full {
 		return nil, failure("login_busy", "too many active browser logins; retry after one finishes", 429)
+	}
+	if err := s.admission.admitLoginStart(s.Config(), time.Now()); err != nil {
+		return nil, err
 	}
 	expires := time.Now().UTC().Add(loginWindow)
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expires) {
