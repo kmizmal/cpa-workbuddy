@@ -132,7 +132,7 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 	if streaming && req.StreamID == "" {
 		return nil, failure("invalid_request", "streaming execution requires a host stream ID", 400)
 	}
-	prepared, err := s.prepareChat(req)
+	target, err := s.validateChatTarget(req)
 	if err != nil {
 		return nil, err
 	}
@@ -142,19 +142,31 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 	if err != nil {
 		return nil, err
 	}
+	reportRejection := func(err error) {
+		emitRiskEvent(call, req.HostCallbackID, riskEvent{Operation: "chat", Site: target.site.id, Decision: riskErrorCode(err), DurationMs: time.Since(eventStart).Milliseconds(), TraceID: eventTrace})
+	}
 	if err := s.risk.check(req.AuthID); err != nil {
-		emitRiskEvent(call, req.HostCallbackID, riskEvent{Operation: "chat", Site: prepared.siteID, Model: prepared.model, Decision: riskErrorCode(err), DurationMs: time.Since(eventStart).Milliseconds(), TraceID: eventTrace})
+		reportRejection(err)
 		finish()
 		return nil, err
 	}
-	if err := s.cooldown.wait(time.Now(), cooldownAccountKey(req.AuthID), cooldownModelKey(prepared.siteID, prepared.model), cooldownChatRouteKey); err != nil {
-		emitRiskEvent(call, req.HostCallbackID, riskEvent{Operation: "chat", Site: prepared.siteID, Model: prepared.model, Decision: riskErrorCode(err), DurationMs: time.Since(eventStart).Milliseconds(), TraceID: eventTrace})
+	waitForChat := func() error {
+		return s.cooldown.wait(time.Now(), cooldownChatRouteKey, cooldownAccountKey(req.AuthID), cooldownModelKey(target.site.id, target.model))
+	}
+	if err := waitForChat(); err != nil {
+		reportRejection(err)
 		finish()
 		return nil, err
 	}
 	release, err := s.admission.admitChat(s.Config(), req.AuthID, time.Now())
 	if err != nil {
-		emitRiskEvent(call, req.HostCallbackID, riskEvent{Operation: "chat", Site: prepared.siteID, Model: prepared.model, Decision: riskErrorCode(err), DurationMs: time.Since(eventStart).Milliseconds(), TraceID: eventTrace})
+		reportRejection(err)
+		finish()
+		return nil, err
+	}
+	prepared, err := prepareChat(req, target)
+	if err != nil {
+		release()
 		finish()
 		return nil, err
 	}
@@ -163,11 +175,30 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 		finish()
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408)
 	}
+	if err := waitForChat(); err != nil {
+		reportRejection(err)
+		release()
+		finish()
+		return nil, err
+	}
 	// A submitted chat is never rewritten or replayed after any response.
 	var opened struct {
 		StatusCode int                 `json:"status_code"`
 		Headers    map[string][]string `json:"headers"`
 		StreamID   string              `json:"stream_id"`
+	}
+	// This last-hop check shares the account restriction's linearization
+	// lock. Operations already admitted here own their callback lifecycle.
+	if err := s.risk.check(req.AuthID); err != nil {
+		reportRejection(err)
+		release()
+		finish()
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		release()
+		finish()
+		return nil, failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408)
 	}
 	if err := hostRPC(call, "host.http.do_stream", prepared.request, &opened); err != nil {
 		release()
@@ -226,25 +257,29 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 			body = nil
 		}
 		fault := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
-		s.holdChatCooldown(req.AuthID, prepared.siteID, prepared.model, fault, time.Now())
-		waitSeconds := int64(0)
-		if wait, ok := retryDelay(fault.RetryAfter, time.Now()); ok {
-			waitSeconds = int64((wait + time.Second - 1) / time.Second)
-		}
-		emitRiskEvent(call, req.HostCallbackID, riskEvent{
-			Operation:    "chat",
-			Site:         prepared.siteID,
-			Model:        prepared.model,
-			Decision:     fault.Code,
-			UpstreamCode: fault.UpstreamCode,
-			WaitSeconds:  waitSeconds,
-			DurationMs:   time.Since(eventStart).Milliseconds(),
-			TraceID:      eventTrace,
-		})
+		firstDecision := true
 		if fault.Code == "account_restricted" {
-			if _, recordErr := s.risk.restrict(req.AuthID, time.Now()); recordErr != nil {
+			var recordErr error
+			firstDecision, recordErr = s.risk.restrict(req.AuthID, time.Now())
+			if recordErr != nil {
 				fault = riskUnavailable()
 			}
+		}
+		fault = s.applyChatWait(req.AuthID, target.site.id, target.model, fault, opened.Headers, time.Now())
+		if firstDecision {
+			waitSeconds := int64(0)
+			if wait, ok := retryDelay(fault.RetryAfter, time.Now()); ok {
+				waitSeconds = int64((wait + time.Second - 1) / time.Second)
+			}
+			emitRiskEvent(call, req.HostCallbackID, riskEvent{
+				Operation:    "chat",
+				Site:         prepared.siteID,
+				Decision:     fault.Code,
+				UpstreamCode: fault.UpstreamCode,
+				WaitSeconds:  waitSeconds,
+				DurationMs:   time.Since(eventStart).Milliseconds(),
+				TraceID:      eventTrace,
+			})
 		}
 		closeErr := cleanup()
 		if closeErr != nil {
@@ -301,8 +336,8 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 	}
 	downstreamID := req.StreamID
 	go func() {
-		defer release()
 		defer finish()
+		defer release()
 		var streamUsage TokenUsage
 		_, streamErr := prepared.consume(read, func(payload []byte) error {
 			if ctx.Err() != nil {

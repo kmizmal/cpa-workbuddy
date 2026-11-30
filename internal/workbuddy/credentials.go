@@ -432,28 +432,40 @@ func credentialFromJSON(raw []byte) (credential, map[string]any, bool, error) {
 // RequestHeaders binds authenticated requests to this persisted identity. Host
 // metadata and request headers cannot override its selected enterprise scope.
 func (auth AuthData) RequestHeaders() (map[string][]string, error) {
-	stored, _, handled, err := credentialFromJSON(auth.StorageJSON)
+	stored, chosen, err := auth.requestCredential()
 	if err != nil {
 		return nil, err
 	}
+	return credentialHeaders(stored, chosen), nil
+}
+
+func (auth AuthData) requestCredential() (credential, site, error) {
+	stored, _, handled, err := credentialFromJSON(auth.StorageJSON)
+	if err != nil {
+		return credential{}, site{}, err
+	}
 	if auth.Provider != provider || !handled {
-		return nil, failure("invalid_credentials", "unsupported WorkBuddy browser credentials", 400)
+		return credential{}, site{}, failure("invalid_credentials", "unsupported WorkBuddy browser credentials", 400)
 	}
 	chosen, err := credentialSite(stored)
 	if err != nil {
-		return nil, err
+		return credential{}, site{}, err
 	}
 	id, _, err := credentialIdentity(stored)
 	if err != nil {
-		return nil, err
+		return credential{}, site{}, err
 	}
 	expectedFileName := stored.FileName
 	if auth.FileName != "" && expectedFileName == "" {
 		expectedFileName = id + ".json"
 	}
 	if auth.ID != id || (auth.FileName != "" && auth.FileName != expectedFileName) {
-		return nil, failure("identity_mismatch", "credential scope does not match the selected account", 400)
+		return credential{}, site{}, failure("identity_mismatch", "credential scope does not match the selected account", 400)
 	}
+	return stored, chosen, nil
+}
+
+func credentialHeaders(stored credential, chosen site) map[string][]string {
 	headers := map[string][]string{
 		"Authorization":    {"Bearer " + stored.AccessToken},
 		"X-User-Id":        {stored.UID},
@@ -471,5 +483,5 @@ func (auth AuthData) RequestHeaders() (map[string][]string, error) {
 		headers["X-Enterprise-Id"] = []string{stored.EnterpriseID}
 		headers["X-Tenant-Id"] = []string{stored.EnterpriseID}
 	}
-	return headers, nil
+	return headers
 }

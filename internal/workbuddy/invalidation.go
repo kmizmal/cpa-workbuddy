@@ -2,78 +2,114 @@ package workbuddy
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
 
-// bearerChallengeError reads only the `error` parameter of a Bearer challenge
-// and ignores parameter-looking text inside quoted descriptions.
+// Accept a single Bearer challenge with unambiguous auth-params. The quoted
+// value alternative keeps commas and escaped quotes inside one parameter.
+var bearerParameter = regexp.MustCompile(`^[ \t]*([A-Za-z][A-Za-z0-9_-]*)[ \t]*=[ \t]*("(?:[^"\\\x00-\x1f\x7f]|\\[ -~])*"|[A-Za-z0-9._~+\-]+)[ \t]*`)
+
 func bearerChallengeError(value string) string {
-	value = strings.TrimSpace(value)
-	scheme, rest, found := strings.Cut(value, " ")
-	if !found || !strings.EqualFold(scheme, "Bearer") {
+	if len(value) > 4096 || !safeValue(value) {
 		return ""
 	}
-	for part := range strings.SplitSeq(rest, ",") {
-		key, raw, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(key), "error") {
-			continue
-		}
-		raw = strings.Trim(strings.TrimSpace(raw), `"`)
-		if strings.EqualFold(raw, "invalid_token") {
-			return "invalid_token"
-		}
+	value = strings.TrimSpace(value)
+	end := strings.IndexAny(value, " \t")
+	if end < 0 || !strings.EqualFold(value[:end], "Bearer") {
+		return ""
 	}
-	return ""
+	var result string
+	seen := make(map[string]bool)
+	for rest := value[end:]; ; {
+		parts := bearerParameter.FindStringSubmatch(rest)
+		if len(parts) != 3 {
+			return ""
+		}
+		key := strings.ToLower(parts[1])
+		if seen[key] {
+			return ""
+		}
+		seen[key] = true
+		if key == "error" && (parts[2] == "invalid_token" || parts[2] == `"invalid_token"`) {
+			result = "invalid_token"
+		}
+		rest = rest[len(parts[0]):]
+		if rest == "" {
+			return result
+		}
+		if rest[0] != ',' {
+			return ""
+		}
+		rest = rest[1:]
+	}
 }
 
 func authenticationReason(status int, headers map[string][]string, body []byte) string {
 	if status < 400 || status >= 500 {
 		return ""
 	}
+	var challenge string
 	if status == 401 {
+		seen := false
 		for key, values := range headers {
 			if !strings.EqualFold(key, "WWW-Authenticate") {
 				continue
 			}
-			for _, value := range values {
-				if bearerChallengeError(value) == "invalid_token" {
-					return "invalid_token"
-				}
+			if seen || len(values) != 1 {
+				return ""
 			}
+			seen = true
+			challenge = bearerChallengeError(values[0])
 		}
 	}
-	var response struct {
-		Code  json.RawMessage `json:"code"`
-		Error json.RawMessage `json:"error"`
+	// A trusted header can stand on its own, but do not parse an oversized
+	// response or accept a JSON response with contradictory auth evidence.
+	if len(body) > chatErrorLimit {
+		return challenge
 	}
-	if json.Unmarshal(body, &response) != nil {
+	root, duplicate := decodeChatObject(body)
+	detail, duplicateDetail := decodeChatObject(root["error"])
+	if duplicate || duplicateDetail {
 		return ""
 	}
-	if status == 401 && (string(response.Code) == "12153" || string(response.Code) == `"12153"`) {
-		return "invalid_grant"
-	}
-	var name string
-	if json.Unmarshal(response.Error, &name) != nil {
-		var detail struct {
-			Type string `json:"type"`
-			Code string `json:"code"`
+	name := func(raw json.RawMessage) string {
+		var value string
+		_ = json.Unmarshal(raw, &value)
+		if value == "token_revoked" {
+			return "revoked"
 		}
-		if json.Unmarshal(response.Error, &detail) != nil {
+		return value
+	}
+	codeName, typeName := name(detail["code"]), name(detail["type"])
+	if codeName != "" && typeName != "" && codeName != typeName {
+		return ""
+	}
+	bodyReason := name(root["error"])
+	if bodyReason == "" {
+		bodyReason = codeName
+		if bodyReason == "" {
+			bodyReason = typeName
+		}
+	}
+	if status == 401 && (string(root["code"]) == "12153" || string(root["code"]) == `"12153"`) {
+		if bodyReason != "" && bodyReason != "invalid_grant" {
 			return ""
 		}
-		name = detail.Code
-		if name == "" {
-			name = detail.Type
-		}
+		bodyReason = "invalid_grant"
 	}
-	switch name {
-	case "invalid_grant":
-		return "invalid_grant"
-	case "revoked", "token_revoked":
-		return "revoked"
+	if challenge != "" {
+		if bodyReason != "" && bodyReason != challenge {
+			return ""
+		}
+		return challenge
+	}
+	switch bodyReason {
+	case "invalid_grant", "revoked":
+		return bodyReason
 	case "invalid_token":
 		if status == 401 {
-			return "invalid_token"
+			return bodyReason
 		}
 	}
 	return ""

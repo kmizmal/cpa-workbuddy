@@ -88,6 +88,7 @@ type session struct {
 	site          site
 	upstreamState string
 	token         *tokenData
+	wait          retryWait // guarded by gate
 }
 
 // Service owns login sessions and admitted authentication, model, and execution
@@ -317,6 +318,10 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 	if full {
 		return nil, failure("login_busy", "too many active browser logins; retry after one finishes", 429)
 	}
+	startScope := "login:start:" + chosen.id
+	if err := s.cooldown.wait(time.Now(), cooldownLoginStartRouteKey, startScope); err != nil {
+		return nil, err
+	}
 	if err := s.admission.admitLoginStart(s.Config(), time.Now()); err != nil {
 		return nil, err
 	}
@@ -334,7 +339,14 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 		"X-No-Enterprise-Id":   {"true"},
 		"X-No-Department-Info": {"true"},
 	}
-	if err := request(ctx, chosen, req.HostCallbackID, call, "POST", "/v2/plugin/auth/state?platform="+chosen.id, headers, []byte("{}"), &got); err != nil {
+	if err := request(ctx, chosen, req.HostCallbackID, call, "POST", "/v2/plugin/auth/state?platform="+chosen.id, headers, []byte("{}"), &got, func() error {
+		return s.cooldown.wait(time.Now(), cooldownLoginStartRouteKey, startScope)
+	}); err != nil {
+		if detail, ok := err.(*upstreamError); ok && waitableHTTPStatus(detail.status) {
+			now := time.Now()
+			s.cooldown.hold(now, rateLimitWait(detail.wait, detail.status, now), cooldownLoginStartRouteKey, startScope)
+			return nil, detail.wait.apply(failure("login_upstream_wait", "WorkBuddy browser login is temporarily unavailable", detail.status), now)
+		}
 		return nil, publicUpstreamError(err)
 	}
 	if strings.TrimSpace(got.State) == "" {
@@ -422,18 +434,34 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 	if chosen.id != sess.site.id {
 		return nil, failure("invalid_site", "poll provider must match the login site", 400)
 	}
-	if err := s.admission.admitLoginPoll(s.Config(), req.State, time.Now()); err != nil {
-		return nil, err
+	if ctx.Err() != nil || sess.ctx.Err() != nil {
+		s.discard(req.State, sess)
+		return invalidSession(), nil
 	}
 	select {
 	case sess.gate <- struct{}{}:
-	case <-ctx.Done():
-		s.discard(req.State, sess)
-		return invalidSession(), nil
-	case <-sess.ctx.Done():
-		return invalidSession(), nil
+	default:
+		return nil, failure("login_poll_busy", "a browser sign-in check is already in progress", 429)
 	}
 	defer func() { <-sess.gate }()
+	if ctx.Err() != nil || sess.ctx.Err() != nil {
+		s.discard(req.State, sess)
+		return invalidSession(), nil
+	}
+	waiting := func() PollResponse {
+		if sess.wait.review {
+			return PollResponse{Status: "pending", Message: "browser sign-in requires operator review"}
+		}
+		return PollResponse{Status: "pending", Message: "waiting for browser sign-in"}
+	}
+	if sess.wait.active(time.Now()) {
+		return waiting(), nil
+	}
+	release, err := s.admission.admitLoginPoll(s.Config(), req.State, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	pollCtx, cancel := context.WithCancel(sess.ctx)
 	stop := context.AfterFunc(ctx, cancel)
 	defer func() { stop(); cancel() }()
@@ -465,9 +493,10 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 		if cancelled() {
 			return invalidSession(), nil
 		}
-		if transient(err, code) {
+		if detail, ok := err.(*upstreamError); ok && detail.transient(code) {
 			keep = true
-			return PollResponse{Status: "pending", Message: "waiting for browser sign-in"}, nil
+			sess.wait = sess.wait.merge(rateLimitWait(detail.wait, detail.status, time.Now()))
+			return waiting(), nil
 		}
 		return PollResponse{Status: "error", Message: "WorkBuddy browser sign-in failed"}, nil
 	}
@@ -550,14 +579,13 @@ type upstreamError struct {
 	code         int
 	invalidToken bool
 	authReason   string
-	retryAfter   string
+	wait         retryWait
 }
 
 func (e *upstreamError) Error() string { return "WorkBuddy request failed" }
 
-func transient(err error, pendingCode int) bool {
-	e, ok := err.(*upstreamError)
-	return ok && (e.status == 408 || e.status == 429 || (pendingCode != 0 && e.code == pendingCode))
+func (e *upstreamError) transient(pendingCode int) bool {
+	return e.status == 408 || e.status == 429 || waitableHTTPStatus(e.status) && e.wait.active(time.Now()) || (pendingCode != 0 && e.code == pendingCode)
 }
 
 func publicUpstreamError(err error) error {
@@ -567,7 +595,7 @@ func publicUpstreamError(err error) error {
 	return failure("upstream_error", "WorkBuddy browser request failed", 502)
 }
 
-func request(ctx context.Context, chosen site, callbackID string, call func(string, []byte) ([]byte, error), method, path string, headers map[string][]string, body []byte, target any) error {
+func request(ctx context.Context, chosen site, callbackID string, call func(string, []byte) ([]byte, error), method, path string, headers map[string][]string, body []byte, target any, checks ...func() error) error {
 	if ctx.Err() != nil {
 		return failure("login_cancelled", "browser login was cancelled or expired", 408)
 	}
@@ -585,6 +613,14 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 	raw, err := json.Marshal(hostRequest{Method: method, URL: chosen.endpoint + path, Headers: headers, Body: body, HostCallbackID: callbackID})
 	if err != nil {
 		return failure("internal_error", "cannot encode host HTTP request", 500)
+	}
+	for _, check := range checks {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return failure("login_cancelled", "browser login was cancelled or expired", 408)
 	}
 	reply, err := call("host.http.do", raw)
 	if ctx.Err() != nil {
@@ -609,13 +645,16 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 		Data json.RawMessage `json:"data"`
 	}
 	status := envelope.Result.StatusCode
-	retryAfter := retryAfterValue(chatHeader(envelope.Result.Headers, "Retry-After"), time.Now())
+	var wait retryWait
+	if waitableHTTPStatus(status) || status >= 200 && status < 300 {
+		wait = responseRetryWait(envelope.Result.Headers, time.Now())
+	}
 	authReason := authenticationReason(status, envelope.Result.Headers, envelope.Result.Body)
 	if status == 401 || status >= 500 || authReason != "" {
-		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason, retryAfter: retryAfter}
+		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason, wait: wait}
 	}
 	if status == 408 || status == 429 {
-		return &upstreamError{status: status, retryAfter: retryAfter}
+		return &upstreamError{status: status, wait: wait}
 	}
 	if json.Unmarshal(envelope.Result.Body, &data) != nil {
 		return failure("invalid_upstream", "WorkBuddy returned an invalid response", 502)
@@ -630,7 +669,7 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 		code = parsed
 	}
 	if status < 200 || status >= 300 || code != 0 {
-		return &upstreamError{status: status, code: code, authReason: authReason, retryAfter: retryAfter}
+		return &upstreamError{status: status, code: code, authReason: authReason, wait: wait}
 	}
 	if len(data.Data) == 0 || string(data.Data) == "null" {
 		return nil

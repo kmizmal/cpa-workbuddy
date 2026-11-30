@@ -346,7 +346,7 @@ func (s *Service) finishScheduledWindow(call func(string, []byte) ([]byte, error
 	finishedAt := time.Now().UTC()
 	summary := summarizeDailyResults(results, nil)
 	if err != nil && len(results) > 0 {
-		summary += "；最后一次检查账号失败: " + err.Error()
+		summary += "；最后一次检查账号失败"
 	} else if err != nil {
 		summary = summarizeDailyResults(results, err)
 	}
@@ -363,9 +363,9 @@ func (s *Service) finishScheduledWindow(call func(string, []byte) ([]byte, error
 	s.schedMu.Unlock()
 
 	emitHostLog(call, "", "info", "WorkBuddy daily scheduled check-in/bonus finished", map[string]any{
-		"summary": summary,
-		"count":   len(results),
-		"missed":  missed,
+		"count":                len(results),
+		"missed":               missed,
+		"account_check_failed": err != nil,
 	})
 }
 
@@ -387,7 +387,7 @@ func maxTime(first time.Time, others ...time.Time) time.Time {
 
 func summarizeDailyResults(results []DailyActionResult, err error) string {
 	if err != nil {
-		return "执行失败: " + err.Error()
+		return "检查账号失败"
 	}
 	if len(results) == 0 {
 		return "无可用账号"

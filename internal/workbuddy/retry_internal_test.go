@@ -20,7 +20,7 @@ func TestRetryDelayAcceptsOnlyForwardLookingValues(t *testing.T) {
 		{"garbage", "soon", 0, false},
 		{"past-date", now.Add(-time.Minute).Format(http.TimeFormat), 0, false},
 		{"future-date", now.Add(30 * time.Minute).Format(http.TimeFormat), 30 * time.Minute, true},
-		{"oversized", "999999999", maxRetryAfter, true},
+		{"oversized", "999999999", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := retryDelay(tc.value, now)

@@ -12,9 +12,7 @@ import (
 )
 
 func TestDailyWritesAreExplicitAndLedgered(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv(workbuddy.ConfigPathEnv, filepath.Join(dir, "config.json"))
-	writeEmptyRiskState(t, dir)
+	configureDailyLedgerFixture(t, true)
 	s := workbuddy.New()
 	defer s.Close()
 
@@ -75,9 +73,7 @@ func TestDailyWritesAreExplicitAndLedgered(t *testing.T) {
 }
 
 func TestUncertainDailyWriteIsNotRetried(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv(workbuddy.ConfigPathEnv, filepath.Join(dir, "config.json"))
-	writeEmptyRiskState(t, dir)
+	configureDailyLedgerFixture(t, true)
 	s := workbuddy.New()
 	defer s.Close()
 

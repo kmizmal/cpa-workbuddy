@@ -234,7 +234,7 @@ type apiCallError struct {
 	message      string
 	invalidToken bool
 	unreadable   bool
-	retryAfter   string
+	wait         retryWait
 }
 
 func (e *apiCallError) Error() string {
@@ -346,11 +346,11 @@ func (s *Service) FetchAccountQuota(ctx context.Context, callbackID string, call
 }
 
 func (s *Service) fetchQuotaWithRefresh(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (QuotaSnapshot, hostAuthRecord, error) {
-	snap, err := fetchQuotaForRecord(ctx, s.risk, callbackID, call, rec, time.Now())
+	snap, err := s.fetchQuotaForRecord(ctx, callbackID, call, rec, time.Now())
 	if err != nil && isAPIUnauthorized(err) {
 		if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
 			rec = refreshed
-			snap, err = fetchQuotaForRecord(ctx, s.risk, callbackID, call, rec, time.Now())
+			snap, err = s.fetchQuotaForRecord(ctx, callbackID, call, rec, time.Now())
 		}
 	}
 	if err != nil {
@@ -408,32 +408,32 @@ type enterpriseUsageDTO struct {
 	CycleResetTime string    `json:"cycleResetTime"`
 }
 
-func fetchQuotaForRecord(ctx context.Context, risk *riskState, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord, now time.Time) (QuotaSnapshot, error) {
+func (s *Service) fetchQuotaForRecord(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord, now time.Time) (QuotaSnapshot, error) {
 	scope := "personal"
 	if rec.Stored.EnterpriseID != "" {
 		scope = "enterprise"
 	}
 	var summary resourceSummaryDTO
-	if _, err := callWorkBuddyAPI(ctx, risk, rec, callbackID, call, http.MethodPost, resourceSummaryPath, []byte("{}"), &summary); err != nil {
+	if _, err := s.callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, resourceSummaryPath, []byte("{}"), &summary); err != nil {
 		return QuotaSnapshot{}, err
 	}
 
 	if scope == "enterprise" && len(summary.Packages) == 0 && len(summary.CreditGroups) == 0 {
 		var ent enterpriseUsageDTO
-		if _, err := callWorkBuddyAPI(ctx, risk, rec, callbackID, call, http.MethodPost, enterpriseUsagePath, []byte("{}"), &ent); err != nil {
+		if _, err := s.callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, enterpriseUsagePath, []byte("{}"), &ent); err != nil {
 			return QuotaSnapshot{}, err
 		}
 		return buildEnterpriseQuotaSnapshot(rec, ent, now), nil
 	}
 
-	packages, pkgErr := fetchDetailPackages(ctx, risk, rec, callbackID, call, now)
+	packages, pkgErr := s.fetchDetailPackages(ctx, rec, callbackID, call, now)
 	if pkgErr != nil && isAPIUnauthorized(pkgErr) {
 		return QuotaSnapshot{}, pkgErr
 	}
 	return buildPersonalQuotaSnapshot(rec, summary, packages, now), nil
 }
 
-func fetchDetailPackages(ctx context.Context, risk *riskState, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), now time.Time) ([]resourcePackageDTO, error) {
+func (s *Service) fetchDetailPackages(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), now time.Time) ([]resourcePackageDTO, error) {
 	day := now.In(beijingLocation).Format("2006-01-02")
 	queries := []struct {
 		path string
@@ -477,7 +477,7 @@ func fetchDetailPackages(ctx context.Context, risk *riskState, rec hostAuthRecor
 				Accounts   []resourcePackageDTO `json:"Accounts"`
 				TotalCount int                  `json:"TotalCount"`
 			}
-			if _, err := callWorkBuddyAPI(ctx, risk, rec, callbackID, call, http.MethodPost, q.path, payload, &pageResp); err != nil {
+			if _, err := s.callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, q.path, payload, &pageResp); err != nil {
 				return out, err
 			}
 			out = append(out, pageResp.Accounts...)
@@ -811,20 +811,7 @@ func (s *Service) runAccountCheckinRecord(ctx context.Context, callbackID string
 		}
 	}
 
-	key, blocked := s.beginDailyWrite(rec, "checkin", "checkin")
-	if blocked != nil {
-		if blocked.Outcome == "done" {
-			// A confirmed prior submission still gets a read-only status
-			// probe so the panel can refresh its display, never a second POST.
-			if probe, _, probeErr := s.probeCNCheckin(ctx, callbackID, call, rec); probeErr == nil && probe.Outcome == "done" {
-				probe.Message = "今日已提交并确认，未重复发送"
-				return probe
-			}
-		}
-		return *blocked
-	}
 	res, nextRec := s.executeCNCheckin(ctx, callbackID, call, rec)
-	res = s.settleDailyWrite(key, res)
 	if res.attempted && (res.Outcome == "pending" || res.Outcome == "failed") {
 		emitRiskEvent(call, callbackID, riskEvent{Operation: "daily_checkin", Site: rec.Site.id, Decision: "write_uncertain", Count: 1, DurationMs: 0, TraceID: riskTraceID()})
 	}
@@ -837,66 +824,100 @@ func (s *Service) runAccountCheckinRecord(ctx context.Context, callbackID string
 	return res
 }
 
-// beginDailyWrite gates a side-effecting daily action through the durable
-// ledger. It returns a ready result when the action must not be sent.
-func (s *Service) beginDailyWrite(rec hostAuthRecord, action, kind string) (string, *DailyActionResult) {
-	now := time.Now()
-	key := writeLedgerKey(rec.Auth.ID, action, now)
-	state, err := s.ledger.begin(key, now)
-	if err != nil {
-		res := dailyLedgerFailure(rec, kind, "写入账本不可用，未发送写请求，请人工核对")
-		return "", &res
-	}
-	switch state {
-	case "confirmed":
-		outcome := "done"
-		message := "今日已提交并确认，未重复发送"
-		if action == "daily_bonus" {
-			outcome = "already_lit"
-			message = "今日已点亮并确认，未重复发送"
-		}
-		res := DailyActionResult{AuthIndex: rec.AuthIndex, AuthID: rec.Auth.ID, Label: rec.Auth.Label, Site: rec.Site.id, Kind: kind, Outcome: outcome, Message: message, PerformedAt: now.UTC()}
-		return "", &res
-	case "pending":
-		res := dailyLedgerFailure(rec, kind, "此前提交结果不确定，已阻止重复发送，请人工核对")
-		return "", &res
-	}
-	return key, nil
+// dailyWriteSubmission carries one verified mutation from its probe to the
+// actual host submission boundary. A read never reserves a ledger entry.
+type dailyWriteSubmission struct {
+	ledger      *writeLedger
+	authID      string
+	action      string
+	heatmapDate string
+	key         string
+	state       string
+	sentAt      time.Time
 }
 
-func (s *Service) settleDailyWrite(key string, res DailyActionResult) DailyActionResult {
-	if key == "" {
+func (w *dailyWriteSubmission) reserve(rec hostAuthRecord, now time.Time) error {
+	if rec.Auth.ID != w.authID || rec.Auth.Disabled {
+		return failure("account_unavailable", "WorkBuddy account is no longer eligible for this operation", 409)
+	}
+	if w.action == "daily_bonus" && w.heatmapDate != dailyWriteDate(now) {
+		return errDailyBusinessDayChanged
+	}
+	key := writeLedgerKey(w.authID, w.action, now)
+	state, err := w.ledger.begin(key, now)
+	if err != nil {
+		return err
+	}
+	w.state = state
+	if state == "started" {
+		w.key = key
+	}
+	return nil
+}
+
+func (w *dailyWriteSubmission) markSent(now time.Time) error {
+	if w.key != writeLedgerKey(w.authID, w.action, now) {
+		return errDailyBusinessDayChanged
+	}
+	w.sentAt = now
+	return nil
+}
+
+func (w *dailyWriteSubmission) settle(res DailyActionResult) DailyActionResult {
+	if w.key == "" {
 		return res
 	}
-	status := "uncertain"
-	switch res.Outcome {
-	case "claimed", "done", "lit", "already_lit":
-		status = "confirmed"
-	case "ineligible", "inactive", "skipped":
-		status = ""
-	case "pending", "failed":
-		if !res.attempted {
+	status := ""
+	if res.attempted {
+		status = "uncertain"
+		switch res.Outcome {
+		case "claimed", "done", "lit":
+			status = "confirmed"
+		case "ineligible", "inactive":
 			status = ""
 		}
 	}
-	if err := s.ledger.settle(key, status, time.Now()); err != nil {
+	if err := w.ledger.settle(w.key, status, time.Now()); err != nil {
 		res.Outcome = "failed"
+		res.Credit = 0
 		res.Message = "写入结果未能持久记录，请人工核对"
 	}
 	return res
 }
 
-func dailyLedgerFailure(rec hostAuthRecord, kind, message string) DailyActionResult {
-	return DailyActionResult{
-		AuthIndex:   rec.AuthIndex,
-		AuthID:      rec.Auth.ID,
-		Label:       rec.Auth.Label,
-		Site:        rec.Site.id,
-		Kind:        kind,
-		Outcome:     "failed",
-		Message:     message,
-		PerformedAt: time.Now().UTC(),
+func (w *dailyWriteSubmission) result(res DailyActionResult, err error) DailyActionResult {
+	res.attempted = !w.sentAt.IsZero()
+	res.PerformedAt = time.Now().UTC()
+	if err == nil {
+		return res
 	}
+	res.Outcome = "failed"
+	res.Credit = 0
+	switch w.state {
+	case "confirmed":
+		res.Outcome = "done"
+		res.Message = "今日已提交并确认，未重复发送"
+		if w.action == "daily_bonus" {
+			res.Outcome = "already_lit"
+			res.Message = "今日已点亮并确认，未重复发送"
+		}
+	case "pending":
+		res.Message = "此前提交结果不确定，已阻止重复发送，请人工核对"
+	default:
+		switch {
+		case res.attempted:
+			res.Message = "提交结果无法确认，请人工核对"
+		case errors.Is(err, errDailyBusinessDayChanged):
+			res.Message = "提交前业务日期已变化，未发送写请求"
+		default:
+			if detail, ok := errors.AsType[*Error](err); ok && detail.Code == "write_ledger_unavailable" {
+				res.Message = "写入账本不可用，未发送写请求，请人工核对"
+			} else {
+				res.Message = "未发送写请求，请检查账号或活动状态"
+			}
+		}
+	}
+	return res
 }
 
 // RunAccountDailyBonus executes Global growth center daily bonus (30/50 credits) via heatmap probe + /v2/report.
@@ -926,12 +947,7 @@ func (s *Service) runAccountDailyBonusRecord(ctx context.Context, callbackID str
 		}
 	}
 
-	key, blocked := s.beginDailyWrite(rec, "daily_bonus", "daily_bonus")
-	if blocked != nil {
-		return *blocked
-	}
 	res, nextRec := s.executeGlobalDailyBonus(ctx, callbackID, call, rec)
-	res = s.settleDailyWrite(key, res)
 	if res.attempted && (res.Outcome == "pending" || res.Outcome == "failed") {
 		emitRiskEvent(call, callbackID, riskEvent{Operation: "daily_bonus", Site: rec.Site.id, Decision: "write_uncertain", Count: 1, DurationMs: 0, TraceID: riskTraceID()})
 	}
@@ -951,7 +967,6 @@ type cnCheckinStatusDTO struct {
 type cnCheckinResultDTO struct {
 	Credit     flexFloat `json:"credit"`
 	StreakDays int       `json:"streak_days"`
-	Message    string    `json:"message"`
 }
 
 func (s *Service) probeCNCheckin(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (DailyActionResult, hostAuthRecord, error) {
@@ -965,11 +980,11 @@ func (s *Service) probeCNCheckin(ctx context.Context, callbackID string, call fu
 		PerformedAt: now,
 	}
 	var st cnCheckinStatusDTO
-	_, err := callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, cnCheckinStatusPath, []byte("{}"), &st)
+	_, err := s.callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, cnCheckinStatusPath, []byte("{}"), &st)
 	if err != nil && isAPIUnauthorized(err) {
 		if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
 			rec = refreshed
-			_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, cnCheckinStatusPath, []byte("{}"), &st)
+			_, err = s.callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodPost, cnCheckinStatusPath, []byte("{}"), &st)
 		}
 	}
 	if err != nil {
@@ -1003,66 +1018,44 @@ func (s *Service) probeCNCheckin(ctx context.Context, callbackID string, call fu
 }
 
 func (s *Service) executeCNCheckin(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (DailyActionResult, hostAuthRecord) {
+	w := dailyWriteSubmission{ledger: s.ledger, authID: rec.Auth.ID, action: "checkin"}
 	res, rec, err := s.probeCNCheckin(ctx, callbackID, call, rec)
 	if err != nil {
 		res.Outcome = "failed"
-		res.Message = err.Error()
-		res.PerformedAt = time.Now().UTC()
+		res.Message = "未能确认签到状态，未发送写请求"
 		return res, rec
 	}
-	if res.Outcome == "done" || res.Outcome == "inactive" {
+	if res.Outcome != "pending" {
 		return res, rec
 	}
 
 	var got cnCheckinResultDTO
-	_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, cnDailyCheckinPath, []byte("{}"), &got)
-	res.attempted = dailyWriteMayHaveSent(err)
-	res.PerformedAt = time.Now().UTC()
+	_, err = s.callBillingAPI(ctx, rec, callbackID, call, http.MethodPost, cnDailyCheckinPath, []byte("{}"), &got, &w)
+	res = w.result(res, err)
 	if err == nil {
 		res.Outcome = "claimed"
 		res.Credit = float64(got.Credit)
-		if res.Credit <= 0 {
-			res.Credit = 100
-		}
 		res.StreakDays = got.StreakDays
-		if strings.TrimSpace(got.Message) != "" {
-			res.Message = got.Message
-		} else {
-			res.Message = fmt.Sprintf("签到成功，获得 %.0f 积分", res.Credit)
-		}
-		return res, rec
-	}
-
-	apiErr, ok := err.(*apiCallError)
-	if !ok {
-		res.Outcome = "failed"
-		res.Message = err.Error()
-		return res, rec
-	}
-	switch apiErr.code {
-	case 1001, 10001:
-		res.Outcome = "done"
-		res.Message = "今日已签到"
-	case 1002:
-		res.Outcome = "ineligible"
-		res.Message = nonEmptyOr(apiErr.message, "当前账号暂不具备签到资格")
-	case 1003:
-		res.Outcome = "inactive"
-		res.Message = nonEmptyOr(apiErr.message, "当前签到活动未开启")
-	default:
-		res.Outcome = "failed"
-		if apiErr.status == http.StatusUnauthorized || apiErr.invalidToken {
-			res.Message = "凭证已失效，请重新登录"
-		} else {
-			res.Message = apiErr.Error()
+		res.Message = fmt.Sprintf("签到成功，获得 %.0f 积分", res.Credit)
+	} else if res.attempted {
+		switch dailyRejectionCode(cnDailyCheckinPath, err) {
+		case 1001, 10001:
+			res.Outcome = "done"
+			res.Message = "今日已签到"
+		case 1002:
+			res.Outcome = "ineligible"
+			res.Message = "当前账号暂不具备签到资格"
+		case 1003:
+			res.Outcome = "inactive"
+			res.Message = "当前签到活动未开启"
 		}
 	}
-	return res, rec
+	return w.settle(res), rec
 }
 
 type heatmapCellDTO struct {
 	Date        string `json:"date"`
-	Score       int    `json:"score"`
+	Score       *int   `json:"score"`
 	HasNewBuddy bool   `json:"has_new_buddy"`
 }
 
@@ -1081,35 +1074,35 @@ func (s *Service) probeGlobalHeatmap(ctx context.Context, callbackID string, cal
 		PerformedAt: now,
 	}
 	var hm heatmapDTO
-	_, err := callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodGet, intlHeatmapPath, nil, &hm)
+	_, err := s.callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodGet, intlHeatmapPath, nil, &hm)
 	if err != nil && isAPIUnauthorized(err) {
 		if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
 			rec = refreshed
-			_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodGet, intlHeatmapPath, nil, &hm)
+			_, err = s.callWorkBuddyAPI(ctx, rec, callbackID, call, http.MethodGet, intlHeatmapPath, nil, &hm)
 		}
 	}
 	if err != nil {
 		return res, rec, err
 	}
-	todayBJ := time.Now().In(beijingLocation).Format("2006-01-02")
+	today := dailyWriteDate(time.Now())
 	var cell *heatmapCellDTO
 	for i := range hm.Cells {
-		if hm.Cells[i].Date == todayBJ {
+		if hm.Cells[i].Date == today {
+			if cell != nil {
+				return res, rec, errDailyBusinessDayChanged
+			}
 			cell = &hm.Cells[i]
-			break
 		}
 	}
-	if cell == nil && len(hm.Cells) > 0 {
-		cell = &hm.Cells[len(hm.Cells)-1]
+	if cell == nil || cell.Score == nil || *cell.Score < 0 {
+		return res, rec, errDailyBusinessDayChanged
 	}
-	if cell != nil {
-		res.TodayDate = cell.Date
-		res.TodayScore = cell.Score
-		if cell.Score > 0 {
-			res.Outcome = "already_lit"
-			res.Message = fmt.Sprintf("今日已点亮（score=%d），奖励次日自动发放", cell.Score)
-			return res, rec, nil
-		}
+	res.TodayDate = today
+	res.TodayScore = *cell.Score
+	if res.TodayScore > 0 {
+		res.Outcome = "already_lit"
+		res.Message = fmt.Sprintf("今日已点亮（score=%d），奖励次日自动发放", res.TodayScore)
+		return res, rec, nil
 	}
 	res.Outcome = "pending"
 	res.Message = "今日成长热力图未点亮"
@@ -1117,45 +1110,40 @@ func (s *Service) probeGlobalHeatmap(ctx context.Context, callbackID string, cal
 }
 
 func (s *Service) executeGlobalDailyBonus(ctx context.Context, callbackID string, call func(string, []byte) ([]byte, error), rec hostAuthRecord) (DailyActionResult, hostAuthRecord) {
+	w := dailyWriteSubmission{ledger: s.ledger, authID: rec.Auth.ID, action: "daily_bonus"}
 	res, rec, err := s.probeGlobalHeatmap(ctx, callbackID, call, rec)
 	if err != nil {
 		res.Outcome = "failed"
-		res.Message = err.Error()
-		res.PerformedAt = time.Now().UTC()
+		res.Message = "未能确认当日成长热力图状态，未发送写请求"
 		return res, rec
 	}
-	if res.Outcome == "already_lit" {
+	if res.Outcome != "pending" {
 		return res, rec
 	}
+	w.heatmapDate = res.TodayDate
 
 	payload, err := buildGrowthReportPayload(rec.Stored.UID, time.Now().UnixMilli())
 	if err != nil {
-		res.Outcome = "failed"
-		res.Message = err.Error()
-		res.PerformedAt = time.Now().UTC()
-		return res, rec
+		return w.result(res, err), rec
 	}
 
-	// Never retry /v2/report on ambiguous failures, including auth failures:
-	// the event may already have been counted upstream.
-	_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, intlReportPath, payload, nil)
-	res.attempted = dailyWriteMayHaveSent(err)
-	res.PerformedAt = time.Now().UTC()
+	// Never retry /v2/report on ambiguous failures. It may already have been counted.
+	_, err = s.callBillingAPI(ctx, rec, callbackID, call, http.MethodPost, intlReportPath, payload, nil, &w)
+	res = w.result(res, err)
 	if err != nil {
-		res.Outcome = "failed"
-		res.Message = err.Error()
-		return res, rec
-	}
-
-	// Re-probe heatmap best-effort so score updates immediately in UI when upstream reflects it.
-	if after, nextRec, pErr := s.probeGlobalHeatmap(ctx, callbackID, call, rec); pErr == nil {
-		rec = nextRec
-		res.TodayDate = after.TodayDate
-		res.TodayScore = after.TodayScore
+		return w.settle(res), rec
 	}
 	res.Outcome = "lit"
 	res.Credit = 30
 	res.Message = "已上报今日活跃点亮（Free 30 / Pro 50 积分将在次日自动到账）"
+	res = w.settle(res)
+	// Refresh the display only; a later day's score never replaces this result.
+	if res.Outcome == "lit" && dailyWriteDate(time.Now()) == w.heatmapDate {
+		if after, nextRec, pErr := s.probeGlobalHeatmap(ctx, callbackID, call, rec); pErr == nil && after.TodayDate == res.TodayDate {
+			rec = nextRec
+			res.TodayScore = after.TodayScore
+		}
+	}
 	return res, rec
 }
 
@@ -1245,13 +1233,13 @@ func (s *Service) runDailyActionRecord(ctx context.Context, callbackID string, c
 	return s.runAccountDailyBonusRecord(ctx, callbackID, call, rec), true
 }
 
-func dailyActionLoadFailure(entry hostAuthEntry, err error) DailyActionResult {
+func dailyActionLoadFailure(entry hostAuthEntry, _ error) DailyActionResult {
 	return DailyActionResult{
 		AuthIndex:   entry.AuthIndex,
 		AuthID:      entry.ID,
 		Label:       entry.Label,
 		Outcome:     "failed",
-		Message:     err.Error(),
+		Message:     "未能读取可用账号，未发送写请求",
 		PerformedAt: time.Now().UTC(),
 	}
 }
@@ -1264,42 +1252,31 @@ type scheduledSubmission struct {
 	uncertain bool
 }
 
-// dailyWriteMayHaveSent reports whether a daily write error can have reached
-// the host HTTP boundary. Pre-send admission and state failures must not create
-// a durable "uncertain" record that blocks a later legitimate attempt.
-func dailyWriteMayHaveSent(err error) bool {
-	if err == nil {
-		return true
-	}
-	if detail, ok := errors.AsType[*Error](err); ok {
-		switch detail.Code {
-		case "risk_state_unavailable", "write_ledger_unavailable", "account_restricted",
-			"host_unavailable", "invalid_credentials", "account_unavailable", "service_closed":
-			return false
-		}
-	}
-	return true
-}
+var errDailyBusinessDayChanged = errors.New("WorkBuddy daily submission date could not be verified")
 
-func dailySubmissionRejected(path string, err error) bool {
+func dailyRejectionCode(path string, err error) int {
 	apiErr, ok := err.(*apiCallError)
-	if !ok || apiErr.unreadable {
-		return false
-	}
-	if apiErr.invalidToken || apiErr.status == http.StatusUnauthorized {
-		return true
-	}
-	if path != cnDailyCheckinPath || apiErr.status >= 500 {
-		return false
+	// Only the HTTP 200 CN envelope is covered by the approved fixtures.
+	// A gateway/permission response cannot settle or remove a reservation.
+	if !ok || apiErr.unreadable || path != cnDailyCheckinPath || apiErr.status != http.StatusOK {
+		return 0
 	}
 	switch apiErr.code {
 	case 1001, 10001, 1002, 1003:
-		return true
+		return apiErr.code
 	}
-	return false
+	return 0
 }
 
-func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (_ json.RawMessage, resultErr error) {
+func (s *Service) callWorkBuddyAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any) (json.RawMessage, error) {
+	return s.callBillingAPI(ctx, rec, callbackID, call, method, path, body, target, nil)
+}
+
+func (s *Service) callBillingAPI(ctx context.Context, rec hostAuthRecord, callbackID string, call func(string, []byte) ([]byte, error), method, path string, body []byte, target any, write *dailyWriteSubmission) (_ json.RawMessage, resultErr error) {
+	mutation := method == http.MethodPost && (path == cnDailyCheckinPath || path == intlReportPath)
+	if mutation != (write != nil) {
+		return nil, writeLedgerUnavailable()
+	}
 	if ctx.Err() != nil {
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
@@ -1325,7 +1302,7 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 		return nil, failure("internal_error", "cannot encode host HTTP request", 500)
 	}
 	var submit *scheduledSubmission
-	if path == cnDailyCheckinPath || path == intlReportPath {
+	if mutation {
 		submit, _ = ctx.Value(scheduledSubmissionKey{}).(*scheduledSubmission)
 	}
 	if submit != nil {
@@ -1333,7 +1310,7 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 			return nil, err
 		}
 		defer func() {
-			if !submit.startedAt.IsZero() && resultErr != nil && !dailySubmissionRejected(path, resultErr) {
+			if !submit.startedAt.IsZero() && resultErr != nil && dailyRejectionCode(path, resultErr) == 0 {
 				submit.uncertain = true
 				// Do not expose this as a retryable API error to the existing
 				// daily action flow. The host may have sent the mutation.
@@ -1341,16 +1318,55 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 			}
 		}()
 	}
-	if err := risk.check(rec.Auth.ID); err != nil {
+	if mutation {
+		// The selected index can be replaced while a read-only probe is in
+		// flight. Re-read host state; never retarget a prepared mutation.
+		current, err := hostAuthGet(call, rec.AuthIndex)
+		if err != nil || rec.AuthIndex == "" || current.AuthIndex != rec.AuthIndex ||
+			current.Auth.ID != write.authID || current.Site.id != rec.Site.id || current.Auth.Disabled {
+			return nil, failure("account_unavailable", "WorkBuddy account is no longer eligible for this operation", 409)
+		}
+	}
+	checkSubmission := func() error {
+		if err := s.risk.check(rec.Auth.ID); err != nil {
+			return err
+		}
+		return s.cooldown.wait(time.Now(), cooldownBillingRouteKey, cooldownAccountKey(rec.Auth.ID))
+	}
+	if err := checkSubmission(); err != nil {
 		return nil, err
 	}
-	if submit != nil {
-		submit.startedAt = time.Now()
+	if mutation {
+		if ctx.Err() != nil {
+			return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
+		}
+		if err := write.reserve(rec, time.Now()); err != nil {
+			return nil, err
+		}
+		if write.state != "started" {
+			return nil, failure("daily_write_blocked", "WorkBuddy daily submission was already recorded", 409)
+		}
+		if err := checkSubmission(); err != nil {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
+		}
+		at := time.Now()
+		// Persistence may outlast midnight. Never send with a stale reservation.
+		if err := write.markSent(at); err != nil {
+			return nil, err
+		}
+		if submit != nil {
+			submit.startedAt = at
+		}
+	} else if ctx.Err() != nil {
+		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
 	reply, err := call("host.http.do", rawReq)
-	// Cancellation stops future requests, but must not erase an explicit
-	// response to a scheduled mutation the host already sent.
-	if submit == nil && ctx.Err() != nil {
+	// Cancellation stops future requests, but does not erase an explicit reply
+	// to a mutation that already reached the callback.
+	if !mutation && ctx.Err() != nil {
 		return nil, failure("request_cancelled", "WorkBuddy request was cancelled", 408)
 	}
 	if err != nil {
@@ -1369,54 +1385,70 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 	}
 
 	status := envelope.Result.StatusCode
-	retryAfter := retryAfterValue(chatHeader(envelope.Result.Headers, "Retry-After"), time.Now())
 	rawBody := bytes.TrimSpace(envelope.Result.Body)
 	authReason := authenticationReason(status, envelope.Result.Headers, rawBody)
 	if status == http.StatusUnauthorized || authReason != "" {
 		return nil, &apiCallError{
 			status:       status,
-			invalidToken: authReason == "invalid_token" || status == http.StatusUnauthorized,
+			invalidToken: authReason == "invalid_token",
 			message:      fmt.Sprintf("authentication rejected (%d)", status),
 		}
 	}
 	if status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
-		return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status), retryAfter: retryAfter}
-	}
-	if len(rawBody) == 0 {
-		if status < 200 || status >= 300 {
-			return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status)}
+		var wait retryWait
+		if waitableHTTPStatus(status) {
+			now := time.Now()
+			wait = responseRetryWait(envelope.Result.Headers, now)
+			s.cooldown.hold(now, rateLimitWait(wait, status, now), cooldownBillingRouteKey, "")
 		}
+		return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status), wait: wait}
+	}
+	if len(rawBody) == 0 && !mutation && status >= 200 && status < 300 {
 		return nil, nil
 	}
-
 	var wrapped struct {
-		Code    json.RawMessage `json:"code"`
-		Message string          `json:"message"`
-		Msg     string          `json:"msg"`
-		Data    json.RawMessage `json:"data"`
+		Code json.RawMessage `json:"code"`
+		Data json.RawMessage `json:"data"`
 	}
-	if json.Unmarshal(rawBody, &wrapped) != nil {
-		if status < 200 || status >= 300 {
-			return nil, &apiCallError{status: status, unreadable: true, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status)}
+	badReply := func() *apiCallError {
+		return &apiCallError{status: status, unreadable: true, message: "WorkBuddy returned an unrecognized response"}
+	}
+	if mutation {
+		root, duplicate := decodeChatObject(rawBody)
+		if root == nil || duplicate || status != http.StatusOK || len(root["code"]) == 0 || bytes.Equal(root["code"], []byte("null")) {
+			return nil, badReply()
 		}
-		return nil, &apiCallError{status: status, unreadable: true, message: "WorkBuddy returned non-JSON response"}
+		for key := range root {
+			switch key {
+			case "code", "data", "message", "msg":
+			default:
+				return nil, badReply()
+			}
+		}
+		wrapped.Code, wrapped.Data = root["code"], root["data"]
+	} else if json.Unmarshal(rawBody, &wrapped) != nil {
+		return nil, badReply()
 	}
-
 	code := 0
-	if len(wrapped.Code) != 0 && string(wrapped.Code) != "null" {
-		val := strings.Trim(string(wrapped.Code), `"`)
-		parsed, err := strconv.Atoi(val)
+	if mutation {
+		if json.Unmarshal(wrapped.Code, &code) != nil {
+			return nil, badReply()
+		}
+	} else if len(wrapped.Code) != 0 && string(wrapped.Code) != "null" {
+		parsed, err := strconv.Atoi(strings.Trim(string(wrapped.Code), `"`))
 		if err != nil {
-			return nil, &apiCallError{status: status, unreadable: true, message: "WorkBuddy returned non-numeric response code"}
+			return nil, badReply()
 		}
 		code = parsed
 	}
-	msg := strings.TrimSpace(wrapped.Message)
-	if msg == "" {
-		msg = strings.TrimSpace(wrapped.Msg)
-	}
 	if status < 200 || status >= 300 || code != 0 {
-		return nil, &apiCallError{status: status, code: code, message: msg, retryAfter: retryAfter}
+		return nil, &apiCallError{status: status, code: code}
+	}
+	if mutation {
+		if string(wrapped.Code) != "0" || !decodeDailyAcknowledgement(path, wrapped.Data, target) {
+			return nil, badReply()
+		}
+		return wrapped.Data, nil
 	}
 
 	payload := rawBody
@@ -1424,17 +1456,47 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 	if len(trimmedData) > 0 && !bytes.Equal(trimmedData, []byte("null")) {
 		payload = trimmedData
 	}
-	if target != nil && len(payload) > 0 {
-		if err := json.Unmarshal(payload, target); err != nil {
-			return nil, &apiCallError{status: status, unreadable: true, message: fmt.Sprintf("decode WorkBuddy payload: %v", err)}
-		}
+	if target != nil && json.Unmarshal(payload, target) != nil {
+		return nil, badReply()
 	}
 	return payload, nil
 }
 
+// Require the documented-by-fixture acknowledgement for each write. An HTTP
+// success, absent business code, or unknown shape is not proof of submission.
+func decodeDailyAcknowledgement(path string, raw json.RawMessage, target any) bool {
+	fields, duplicate := decodeChatObject(raw)
+	if fields == nil || duplicate {
+		return false
+	}
+	if path == intlReportPath {
+		return len(fields) == 0
+	}
+	result, ok := target.(*cnCheckinResultDTO)
+	if !ok {
+		return false
+	}
+	for key := range fields {
+		switch key {
+		case "credit", "streak_days", "message":
+		default:
+			return false
+		}
+	}
+	var credit float64
+	if json.Unmarshal(fields["credit"], &credit) != nil || credit <= 0 {
+		return false
+	}
+	if streak, ok := fields["streak_days"]; ok && json.Unmarshal(streak, &result.StreakDays) != nil {
+		return false
+	}
+	result.Credit = flexFloat(credit)
+	return true
+}
+
 func isAPIUnauthorized(err error) bool {
 	apiErr, ok := err.(*apiCallError)
-	return ok && (apiErr.status == http.StatusUnauthorized || apiErr.invalidToken)
+	return ok && apiErr.invalidToken
 }
 
 func toPublicError(err error) error {
@@ -1446,11 +1508,12 @@ func toPublicError(err error) error {
 		if status == 0 || (status >= 200 && status < 300) {
 			status = 502
 		}
-		detail := failure("upstream_error", apiErr.Error(), status)
-		detail.RetryAfter = apiErr.retryAfter
-		return detail
+		if status == http.StatusUnauthorized && !apiErr.invalidToken {
+			return failure("gateway_rejected", "WorkBuddy gateway rejected the request", http.StatusBadGateway)
+		}
+		return apiErr.wait.apply(failure("upstream_error", apiErr.Error(), status), time.Now())
 	}
-	return failure("upstream_error", err.Error(), 502)
+	return failure("upstream_error", "WorkBuddy upstream request failed", 502)
 }
 
 func parseBeijingTime(value string) (time.Time, bool) {
@@ -1491,11 +1554,4 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-func nonEmptyOr(val, fallback string) string {
-	if strings.TrimSpace(val) != "" {
-		return val
-	}
-	return fallback
 }

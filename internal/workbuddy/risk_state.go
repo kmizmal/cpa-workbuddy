@@ -29,18 +29,20 @@ type riskAccount struct {
 type riskDocument struct {
 	Version  int                    `json:"version"`
 	Accounts map[string]riskAccount `json:"accounts"`
+	Active   bool                   `json:"active,omitempty"`
 }
 
 // riskState provides the last-hop admission linearization point. The caller
 // releases this lock before invoking the host: an admitted operation can be in
 // flight when a restriction is recorded, but subsequent admissions fail.
 type riskState struct {
-	mu     sync.Mutex
-	path   string
-	marker string
-	file   os.FileInfo
-	bad    bool
-	doc    riskDocument
+	mu         sync.Mutex
+	path       string
+	marker     string
+	file       os.FileInfo
+	markerFile os.FileInfo
+	bad        bool
+	doc        riskDocument
 }
 
 func newRiskState(configPath string) *riskState {
@@ -56,15 +58,13 @@ func newRiskState(configPath string) *riskState {
 	}
 	r.path = path
 	r.doc, r.file, err = readRiskDocument(path)
-	if err != nil {
-		// A missing or unreadable state file is never treated as a fresh
-		// installation. Deployment must explicitly initialize it so that an
-		// upgrade with a lost safety file cannot silently regain access.
+	if err != nil || r.doc.Active {
+		// Only an explicitly initialized, clean document may be opened.
+		// The durable active bit also detects unclean shutdown if the
+		// ownership marker itself disappeared.
 		r.bad = true
 		return r
 	}
-	// Never acquire ownership by interpreting a missing state file as empty.
-	// A stale marker means the prior instance might have lost a new decision.
 	marker := path + ".active"
 	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -72,9 +72,13 @@ func newRiskState(configPath string) *riskState {
 		return r
 	}
 	r.marker = marker
-	if errors.Join(f.Sync(), f.Close(), syncRiskDirectory(path)) != nil || !r.integrityLocked() {
+	r.markerFile, err = f.Stat()
+	if errors.Join(err, f.Sync(), f.Close(), syncRiskDirectory(path)) != nil || !r.integrityLocked() {
 		r.bad = true
+		return r
 	}
+	r.doc.Active = true
+	r.bad = r.persistLocked() != nil
 	return r
 }
 
@@ -103,7 +107,15 @@ func readRiskDocument(path string) (riskDocument, os.FileInfo, error) {
 	}
 	root, duplicate := decodeChatObject(body)
 	accounts, duplicateAccounts := decodeChatObject(root["accounts"])
-	if duplicate || duplicateAccounts || len(root) != 2 || accounts == nil || len(accounts) > riskAccountLimit || json.Unmarshal(root["version"], &doc.Version) != nil || doc.Version != riskStateVersion {
+	if duplicate || duplicateAccounts || accounts == nil || len(accounts) > riskAccountLimit || json.Unmarshal(root["version"], &doc.Version) != nil || doc.Version != riskStateVersion {
+		return doc, nil, bad
+	}
+	if active, present := root["active"]; present {
+		if len(root) != 3 || !bytes.Equal(bytes.TrimSpace(active), []byte("true")) {
+			return doc, nil, bad
+		}
+		doc.Active = true
+	} else if len(root) != 2 {
 		return doc, nil, bad
 	}
 	doc.Accounts = make(map[string]riskAccount, len(accounts))
@@ -143,7 +155,7 @@ func (r *riskState) integrityLocked() bool {
 		return false
 	}
 	marker, err := os.Lstat(r.marker)
-	return err == nil && marker.Mode().IsRegular()
+	return err == nil && marker.Mode().IsRegular() && r.markerFile != nil && os.SameFile(r.markerFile, marker)
 }
 
 func riskUnavailable() *Error {
@@ -233,9 +245,11 @@ func (r *riskState) close() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.marker != "" && !r.bad && r.integrityLocked() {
-		if os.Remove(r.marker) == nil {
-			_ = syncRiskDirectory(r.path)
-		}
+	if r.marker == "" || r.bad || !r.integrityLocked() {
+		return
+	}
+	r.doc.Active = false
+	if r.persistLocked() == nil && os.Remove(r.marker) == nil {
+		_ = syncRiskDirectory(r.path)
 	}
 }

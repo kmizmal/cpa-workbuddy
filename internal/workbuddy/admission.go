@@ -1,12 +1,12 @@
 package workbuddy
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
 
-// admission keeps bounded, per-instance request budgets. It is not a
-// distributed quota and must not be presented as one.
+// admission holds bounded, per-instance request budgets, not distributed quotas.
 type admission struct {
 	mu      sync.Mutex
 	windows map[string][]time.Time
@@ -35,21 +35,17 @@ func (a *admission) prune(key string, cutoff time.Time) []time.Time {
 	return values
 }
 
-func (a *admission) count(key string, now time.Time, window time.Duration) int {
-	return len(a.prune(key, now.Add(-window)))
-}
-
 func (a *admission) charge(key string, now time.Time) {
-	a.windows[key] = append(a.windows[key], now)
+	values := a.windows[key]
+	if len(values) > 0 && now.Before(values[len(values)-1]) {
+		// Callers sampled the clock before taking this lock. Keep the
+		// window ordered without making a concurrent admission expire early.
+		now = values[len(values)-1]
+	}
+	a.windows[key] = append(values, now)
 }
 
-// admitChat atomically charges the applicable dimensions. Session quotas are
-// omitted because the executor request carries no host-verified session ID;
-// the account and instance dimensions remain enforced.
 func (a *admission) reserveKeys(cfg PluginConfig, keys ...string) error {
-	if cfg.AdmissionMaxKeys <= 0 {
-		return nil
-	}
 	fresh := 0
 	for _, key := range keys {
 		if _, present := a.windows[key]; !present {
@@ -64,89 +60,132 @@ func (a *admission) reserveKeys(cfg PluginConfig, keys ...string) error {
 
 func (a *admission) pruneStale(now time.Time) {
 	for key := range a.windows {
-		a.prune(key, now.Add(-time.Hour))
+		window := time.Minute
+		if key == "chat:global:hour" || strings.HasPrefix(key, "chat:auth:hour:") {
+			window = time.Hour
+		}
+		a.prune(key, now.Add(-window))
 	}
 }
 
+type admissionBudget struct {
+	key   string
+	limit int
+	span  time.Duration
+}
+
+func (a *admission) nextAdmission(budgets ...admissionBudget) time.Time {
+	var next time.Time
+	for _, budget := range budgets {
+		values := a.windows[budget.key]
+		if len(values) >= budget.limit {
+			at := values[len(values)-budget.limit].Add(budget.span)
+			if at.After(next) {
+				next = at
+			}
+		}
+	}
+	return next
+}
+
+func budgetFailure(code, message string, next, now time.Time) *Error {
+	detail := failure(code, message, 429)
+	detail.RetryAfter = formatRetryAfterSeconds(int64((next.Sub(now) + time.Second - 1) / time.Second))
+	return detail
+}
+
+// acquire and the returned release keep only live concurrency keys.
+// The caller holds a.mu when acquiring; release acquires it separately.
+func (a *admission) acquire(keys ...string) func() {
+	for _, key := range keys {
+		a.running[key]++
+	}
+	return sync.OnceFunc(func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for _, key := range keys {
+			if a.running[key] == 1 {
+				delete(a.running, key)
+			} else {
+				a.running[key]--
+			}
+		}
+	})
+}
+
+// admitChat atomically charges the account and instance dimensions. There is
+// no session allocation without a host-verified session identifier.
 func (a *admission) admitChat(cfg PluginConfig, authID string, now time.Time) (func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if authID == "" {
 		return nil, failure("invalid_credentials", "WorkBuddy account identity is required", 400)
 	}
-	a.pruneStale(now)
-	if err := a.reserveKeys(cfg, "chat:auth:minute:"+authID, "chat:auth:hour:"+authID); err != nil {
-		return nil, err
-	}
-	globalRun, authRun := a.running["chat:global"], a.running["chat:auth:"+authID]
-	if globalRun >= cfg.ChatGlobalConcurrency {
+	const globalRun = "chat:global"
+	authRun := "chat:auth:" + authID
+	if a.running[globalRun] >= cfg.ChatGlobalConcurrency {
 		return nil, failure("local_concurrency_busy", "WorkBuddy instance chat concurrency is saturated", 429)
 	}
-	if authRun >= cfg.ChatAuthConcurrency {
+	if a.running[authRun] >= cfg.ChatAuthConcurrency {
 		return nil, failure("local_concurrency_busy", "WorkBuddy account chat concurrency is saturated", 429)
 	}
-	if a.count("chat:global:minute", now, time.Minute) >= cfg.ChatGlobalPerMinute ||
-		a.count("chat:auth:minute:"+authID, now, time.Minute) >= cfg.ChatAuthPerMinute {
-		return nil, failure("local_rate_limited", "WorkBuddy request budget is exhausted; retry shortly", 429)
+	a.pruneStale(now)
+	budgets := [...]admissionBudget{
+		{"chat:global:minute", cfg.ChatGlobalPerMinute, time.Minute},
+		{"chat:auth:minute:" + authID, cfg.ChatAuthPerMinute, time.Minute},
+		{"chat:global:hour", cfg.ChatGlobalPerHour, time.Hour},
+		{"chat:auth:hour:" + authID, cfg.ChatAuthPerHour, time.Hour},
 	}
-	if a.count("chat:global:hour", now, time.Hour) >= cfg.ChatGlobalPerHour ||
-		a.count("chat:auth:hour:"+authID, now, time.Hour) >= cfg.ChatAuthPerHour {
-		return nil, failure("local_rate_limited", "WorkBuddy hourly request budget is exhausted", 429)
+	if next := a.nextAdmission(budgets[:]...); next.After(now) {
+		return nil, budgetFailure("local_rate_limited", "WorkBuddy request budget is exhausted", next, now)
 	}
-	a.charge("chat:global:minute", now)
-	a.charge("chat:auth:minute:"+authID, now)
-	a.charge("chat:global:hour", now)
-	a.charge("chat:auth:hour:"+authID, now)
-	a.running["chat:global"] = globalRun + 1
-	a.running["chat:auth:"+authID] = authRun + 1
-	released := false
-	return func() {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if released {
-			return
-		}
-		released = true
-		if a.running["chat:global"] > 0 {
-			a.running["chat:global"]--
-		}
-		if a.running["chat:auth:"+authID] > 0 {
-			a.running["chat:auth:"+authID]--
-		}
-	}, nil
+	if err := a.reserveKeys(cfg, budgets[0].key, budgets[1].key, budgets[2].key, budgets[3].key); err != nil {
+		return nil, err
+	}
+	for _, budget := range budgets {
+		a.charge(budget.key, now)
+	}
+	return a.acquire(globalRun, authRun), nil
 }
 
 func (a *admission) admitLoginStart(cfg PluginConfig, now time.Time) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.pruneStale(now)
-	if err := a.reserveKeys(cfg, "login:start"); err != nil {
+	const key = "login:start"
+	if next := a.nextAdmission(admissionBudget{key, cfg.LoginStartPerMinute, time.Minute}); next.After(now) {
+		return budgetFailure("login_busy", "too many browser logins", next, now)
+	}
+	if err := a.reserveKeys(cfg, key); err != nil {
 		return err
 	}
-	if a.count("login:start", now, time.Minute) >= cfg.LoginStartPerMinute {
-		return failure("login_busy", "too many browser logins; retry shortly", 429)
-	}
-	a.charge("login:start", now)
+	a.charge(key, now)
 	return nil
 }
 
-func (a *admission) admitLoginPoll(cfg PluginConfig, sessionKey string, now time.Time) error {
+// admitLoginPoll is called only while the caller owns the live session's gate.
+func (a *admission) admitLoginPoll(cfg PluginConfig, sessionKey string, now time.Time) (func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	const key = "login:poll"
+	if a.running[key] >= cfg.LoginPollConcurrency {
+		return nil, failure("login_poll_busy", "WorkBuddy login poll concurrency is saturated", 429)
+	}
 	a.pruneStale(now)
-	if err := a.reserveKeys(cfg, "login:poll"); err != nil {
-		return err
+	if last := a.polls[sessionKey]; !last.IsZero() {
+		if next := last.Add(time.Duration(cfg.LoginPollMinIntervalMS) * time.Millisecond); next.After(now) {
+			return nil, budgetFailure("login_poll_busy", "browser sign-in is being checked too frequently", next, now)
+		}
 	}
-	last := a.polls[sessionKey]
-	if !last.IsZero() && now.Sub(last) < time.Duration(cfg.LoginPollMinIntervalMS)*time.Millisecond {
-		return failure("login_poll_busy", "browser sign-in is being checked too frequently", 429)
+	if next := a.nextAdmission(admissionBudget{key, cfg.LoginPollPerMinute, time.Minute}); next.After(now) {
+		return nil, budgetFailure("login_busy", "too many browser sign-in checks", next, now)
 	}
-	if a.count("login:poll", now, time.Minute) >= cfg.LoginPollPerMinute {
-		return failure("login_busy", "too many browser sign-in checks; retry shortly", 429)
+	if err := a.reserveKeys(cfg, key); err != nil {
+		return nil, err
 	}
 	a.polls[sessionKey] = now
-	a.charge("login:poll", now)
-	return nil
+	a.charge(key, now)
+	return a.acquire(key), nil
 }
 
 func (a *admission) forgetSession(sessionKey string) {

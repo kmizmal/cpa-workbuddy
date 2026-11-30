@@ -312,60 +312,62 @@ func TestConcurrentSitesRestoreCredentialsAndConsumeSuccess(t *testing.T) {
 }
 
 func TestPendingPollsRetainTokenAndOnlyKnownFailuresWait(t *testing.T) {
-	s := workbuddy.New()
-	defer s.Close()
-	tokens, accounts := 0, 0
-	call := host(t, func(req httpRequest) ([]byte, error) {
-		u, _ := url.Parse(req.URL)
-		switch u.Path {
-		case "/v2/plugin/auth/state":
-			return success(stateReply("workbuddy"))
-		case "/v2/plugin/auth/token":
-			tokens++
-			switch tokens {
-			case 1:
-				return response(200, map[string]any{"code": "11217", "msg": "secret upstream detail"})
-			case 2:
-				return success(map[string]any{})
-			case 3:
-				return response(429, map[string]any{"msg": "rate limit detail"})
-			default:
-				return success(map[string]any{"accessToken": "retained-token", "expiresIn": 3600, "refreshExpiresIn": 7200})
+	synctest.Test(t, func(t *testing.T) {
+		s := workbuddy.New()
+		defer s.Close()
+		tokens, accounts := 0, 0
+		call := host(t, func(req httpRequest) ([]byte, error) {
+			u, _ := url.Parse(req.URL)
+			switch u.Path {
+			case "/v2/plugin/auth/state":
+				return success(stateReply("workbuddy"))
+			case "/v2/plugin/auth/token":
+				tokens++
+				switch tokens {
+				case 1:
+					return response(200, map[string]any{"code": "11217", "msg": "secret upstream detail"})
+				case 2:
+					return success(map[string]any{})
+				case 3:
+					return response(429, map[string]any{"msg": "rate limit detail"})
+				default:
+					return success(map[string]any{"accessToken": "retained-token", "expiresIn": 3600, "refreshExpiresIn": 7200})
+				}
+			case "/v2/plugin/login/account":
+				accounts++
+				if req.Headers["Authorization"][0] != "Bearer retained-token" || req.Headers["X-Domain"][0] != "copilot.tencent.com" {
+					t.Error("pending account lost token or default domain")
+				}
+				switch accounts {
+				case 1:
+					return response(200, map[string]any{"code": 12151})
+				case 2:
+					return response(408, map[string]any{})
+				case 3:
+					return success(map[string]any{})
+				default:
+					return success(map[string]any{"uid": "u"})
+				}
 			}
-		case "/v2/plugin/login/account":
-			accounts++
-			if req.Headers["Authorization"][0] != "Bearer retained-token" || req.Headers["X-Domain"][0] != "copilot.tencent.com" {
-				t.Error("pending account lost token or default domain")
+			return nil, errors.New("unexpected request")
+		})
+		flow := begin(t, s, "workbuddy", call)
+		before := time.Now()
+		for _, seconds := range []int{2, 2, 30, 2, 2, 2} {
+			if got := poll(t, s, context.Background(), flow.State, call); got.Status != "pending" || strings.Contains(got.Message, "secret") {
+				t.Fatal("known pending or transient response did not wait safely")
 			}
-			switch accounts {
-			case 1:
-				return response(200, map[string]any{"code": 12151})
-			case 2:
-				return response(408, map[string]any{})
-			case 3:
-				return success(map[string]any{})
-			default:
-				return success(map[string]any{"uid": "u"})
-			}
+			time.Sleep(time.Duration(seconds) * time.Second)
 		}
-		return nil, errors.New("unexpected request")
+		got := poll(t, s, context.Background(), flow.State, call)
+		if got.Status != "success" || tokens != 4 || accounts != 4 {
+			t.Fatal("account polling re-fetched an already obtained token")
+		}
+		expires, err := time.Parse(time.RFC3339Nano, got.Auth.Metadata["expires_at"].(string))
+		if err != nil || expires.Before(before.Add(time.Hour-time.Second)) || expires.After(time.Now().Add(time.Hour)) {
+			t.Fatal("relative access expiry was not resolved to an absolute host expiry")
+		}
 	})
-	flow := begin(t, s, "workbuddy", call)
-	before := time.Now()
-	for range 6 {
-		if got := poll(t, s, context.Background(), flow.State, call); got.Status != "pending" || strings.Contains(got.Message, "secret") {
-			t.Fatal("known pending or transient response did not wait safely")
-		}
-		time.Sleep(2100 * time.Millisecond)
-	}
-	got := poll(t, s, context.Background(), flow.State, call)
-	if got.Status != "success" || tokens != 4 || accounts != 4 {
-		t.Fatal("account polling re-fetched an already obtained token")
-	}
-	expires, err := time.Parse(time.RFC3339Nano, got.Auth.Metadata["expires_at"].(string))
-	if err != nil || expires.Before(before.Add(time.Hour-time.Second)) || expires.After(time.Now().Add(time.Hour)) {
-		t.Fatal("relative access expiry was not resolved to an absolute host expiry")
-	}
 }
 
 func TestTerminalPollFailuresDiscardSessionWithoutSecretDetails(t *testing.T) {

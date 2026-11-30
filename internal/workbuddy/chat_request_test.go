@@ -180,6 +180,8 @@ func mustRequestProtocolJSON(t *testing.T, value any) string {
 func TestChatRequestRejectsUnsupportedAndInvalidInputBeforeHTTP(t *testing.T) {
 	s := workbuddy.New()
 	defer s.Close()
+	// These cases exercise input validation independently of the shared budget.
+	relaxChatAdmission(t, s)
 	auth := parsedIdentity(t, "workbuddy", "")
 	for _, tc := range []struct {
 		name, model, payload, code string

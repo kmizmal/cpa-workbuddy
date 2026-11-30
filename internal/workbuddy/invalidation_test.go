@@ -20,7 +20,7 @@ func TestRefreshErrorsPreserveManagerClassificationWithoutPersistence(t *testing
 		code   string
 		want   int
 	}{
-		{"plain-unauthorized", 401, map[string]any{"error": "unauthorized"}, "refresh_rejected", 401},
+		{"plain-unauthorized", 401, map[string]any{"error": "unauthorized"}, "gateway_rejected", 502},
 		{"invalid-grant", 400, map[string]any{"error": "invalid_grant"}, "invalid_grant", 401},
 		{"typed-invalid-grant", 400, map[string]any{"error": map[string]any{"type": "invalid_grant"}}, "invalid_grant", 401},
 		{"coded-invalid-grant", 400, map[string]any{"error": map[string]any{"code": "invalid_grant"}}, "invalid_grant", 401},
@@ -65,6 +65,13 @@ func TestRefreshErrorsPreserveManagerClassificationWithoutPersistence(t *testing
 			}
 			h.onRefresh = nil
 			result, err := invoke(s, context.Background(), "auth.refresh", refreshWire(auth), h.call)
+			if tc.status == 429 {
+				waiting, ok := errors.AsType[*workbuddy.Error](err)
+				if !ok || waiting.Code != "local_cooldown" || waiting.RetryAfter == "" || len(h.refreshes) != 1 {
+					t.Fatalf("refresh ignored local cooldown: %v, %d calls", err, len(h.refreshes))
+				}
+				return
+			}
 			if err != nil || result.(workbuddy.RefreshResponse).Auth.Metadata["access_token"] != "access-next" || len(h.refreshes) != 2 {
 				t.Fatalf("plugin cached a failed refresh or retained terminal state: %v", err)
 			}

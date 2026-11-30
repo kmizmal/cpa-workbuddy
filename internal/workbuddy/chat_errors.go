@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
 
@@ -207,5 +206,5 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 	if matched != "" {
 		message += " (upstream code " + matched + ")"
 	}
-	return &Error{Code: code, Message: message, HTTPStatus: status, UpstreamCode: matched, RetryAfter: retryAfterValue(chatHeader(headers, "Retry-After"), time.Now())}
+	return &Error{Code: code, Message: message, HTTPStatus: status, UpstreamCode: matched}
 }

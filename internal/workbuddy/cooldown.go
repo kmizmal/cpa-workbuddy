@@ -1,118 +1,98 @@
 package workbuddy
 
 import (
-	"strconv"
 	"sync"
 	"time"
 )
 
 const (
-	cooldownDefault = 30 * time.Second
-	cooldownMaxKeys = 4096
+	cooldownDefault            = 30 * time.Second
+	cooldownMaxKeys            = 4096
+	cooldownChatRouteKey       = "route:chat"
+	cooldownRefreshRouteKey    = "route:refresh"
+	cooldownBillingRouteKey    = "route:billing"
+	cooldownLoginStartRouteKey = "route:login:start"
 )
 
-// cooldown tracks short, scoped waits created only by confirmed upstream
-// evidence. It never turns an ordinary 401/403 into an account restriction.
+// cooldown tracks scoped, non-persistent holds for one active instance.
+// Saturation never drops a live wait: new holds use a fixed per-operation route.
 type cooldown struct {
-	mu    sync.Mutex
-	until map[string]time.Time
+	mu     sync.Mutex
+	scopes map[string]retryWait
+	routes map[string]retryWait
 }
 
 func newCooldown() *cooldown {
-	return &cooldown{until: make(map[string]time.Time)}
+	return &cooldown{scopes: make(map[string]retryWait), routes: make(map[string]retryWait)}
 }
 
-func cooldownAccountKey(authID string) string { return "account:" + authID }
+func cooldownAccountKey(authID string) string      { return "account:" + authID }
+func cooldownModelKey(siteID, model string) string { return "model:" + siteID + ":" + model }
 
-func cooldownModelKey(site, model string) string { return "model:" + site + ":" + model }
-
-const cooldownChatRouteKey = "route:chat"
-
-// wait returns a bounded 429 error when any supplied scope is still cooling.
-func (c *cooldown) wait(now time.Time, keys ...string) error {
+func (c *cooldown) wait(now time.Time, route string, keys ...string) error {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var until time.Time
+	wait := c.routes[route]
 	for _, key := range keys {
-		if at, ok := c.until[key]; ok && at.After(now) && at.After(until) {
-			until = at
-		}
+		wait = wait.merge(c.scopes[key])
 	}
-	if until.IsZero() {
+	if !wait.active(now) {
 		return nil
 	}
-	seconds := int64((until.Sub(now) + time.Second - 1) / time.Second)
-	detail := failure("local_cooldown", "WorkBuddy is cooling down after a rate-limit response", 429)
-	detail.RetryAfter = formatRetryAfterSeconds(seconds)
-	return detail
+	return wait.apply(failure("local_cooldown", "WorkBuddy is waiting after an upstream response", 429), now)
 }
 
-// hold extends a scope to at least until. Existing longer waits win.
-func (c *cooldown) hold(key string, until time.Time, now time.Time) {
-	if c == nil || key == "" || !until.After(now) {
+func (c *cooldown) hold(now time.Time, wait retryWait, route, scope string) {
+	if c == nil || !wait.active(now) {
 		return
-	}
-	if until.Sub(now) > maxRetryAfter {
-		until = now.Add(maxRetryAfter)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if existing, ok := c.until[key]; ok && existing.After(until) {
-		return
-	}
-	if len(c.until) >= cooldownMaxKeys {
-		c.pruneLocked(now)
-		if len(c.until) >= cooldownMaxKeys {
+	if scope != "" {
+		if existing, ok := c.scopes[scope]; ok {
+			c.scopes[scope] = existing.merge(wait)
+			return
+		}
+		if len(c.scopes) >= cooldownMaxKeys {
+			for key, existing := range c.scopes {
+				if !existing.active(now) {
+					delete(c.scopes, key)
+				}
+			}
+		}
+		if len(c.scopes) < cooldownMaxKeys {
+			c.scopes[scope] = wait
 			return
 		}
 	}
-	c.until[key] = until
+	c.routes[route] = c.routes[route].merge(wait)
 }
 
-func (c *cooldown) pruneLocked(now time.Time) {
-	for key, until := range c.until {
-		if !until.After(now) {
-			delete(c.until, key)
-		}
-	}
-}
-
-func formatRetryAfterSeconds(seconds int64) string {
-	if seconds <= 0 {
-		return ""
-	}
-	return strconv.FormatInt(seconds, 10)
-}
-
-// holdChatCooldown applies only the scope proven by the classified response.
-// A supplied Retry-After extends the wait; it never shortens it.
-func (s *Service) holdChatCooldown(authID, site, model string, fault *Error, now time.Time) {
-	if s == nil || s.cooldown == nil || fault == nil {
-		return
-	}
-	delay, ok := retryDelay(fault.RetryAfter, now)
+func (s *Service) applyChatWait(authID, siteID, model string, fault *Error, headers map[string][]string, now time.Time) *Error {
+	var scope string
+	limit := false
 	switch fault.Code {
 	case "soft_rate_limit":
-		if !ok {
-			delay = cooldownDefault
-		}
-		s.cooldown.hold(cooldownAccountKey(authID), now.Add(delay), now)
+		scope, limit = cooldownAccountKey(authID), true
 	case "model_busy":
-		if !ok {
-			delay = cooldownDefault
-		}
-		s.cooldown.hold(cooldownModelKey(site, model), now.Add(delay), now)
+		scope, limit = cooldownModelKey(siteID, model), true
 	case "rate_limit_exceeded":
-		if !ok {
-			delay = cooldownDefault
-		}
-		s.cooldown.hold(cooldownChatRouteKey, now.Add(delay), now)
+		limit = true
+	case "upstream_queue_pending", "upstream_timeout", "upstream_unavailable":
+		// No implicit retries or polling. Honor explicit waiting only.
 	default:
-		if ok {
-			s.cooldown.hold(cooldownChatRouteKey, now.Add(delay), now)
-		}
+		return fault
 	}
+	wait := responseRetryWait(headers, now)
+	if !wait.active(now) && limit {
+		// Enforce a conservative local wait even without a valid source hint,
+		// but do not change the upstream error's advertised hint.
+		s.cooldown.hold(now, retryWait{until: now.Add(cooldownDefault)}, cooldownChatRouteKey, scope)
+		return fault
+	}
+	s.cooldown.hold(now, wait, cooldownChatRouteKey, scope)
+	return wait.apply(fault, now)
 }

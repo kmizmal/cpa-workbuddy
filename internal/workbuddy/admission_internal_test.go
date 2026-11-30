@@ -42,6 +42,9 @@ func TestAdmissionConcurrencyAndRelease(t *testing.T) {
 	}
 	release()
 	release()
+	if len(a.running) != 0 {
+		t.Fatal("a released chat permit retained a concurrency key")
+	}
 	if _, err := a.admitChat(cfg, "workbuddy-a", now); err != nil {
 		t.Fatalf("release did not restore capacity: %v", err)
 	}
@@ -110,15 +113,27 @@ func TestAdmissionLoginBudgetsAndPollInterval(t *testing.T) {
 	}
 
 	cfg.LoginPollMinIntervalMS = 2000
-	if err := a.admitLoginPoll(cfg, "state", now); err != nil {
+	cfg.LoginPollConcurrency = 1
+	release, err := a.admitLoginPoll(cfg, "state", now)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.admitLoginPoll(cfg, "state", now.Add(time.Second)); detailCode(t, err) != "login_poll_busy" {
+	if _, err := a.admitLoginPoll(cfg, "other", now); detailCode(t, err) != "login_poll_busy" {
+		t.Fatalf("instance poll concurrency error = %v", err)
+	}
+	release()
+	release()
+	if len(a.running) != 0 {
+		t.Fatal("a released login permit retained a concurrency key")
+	}
+	if _, err := a.admitLoginPoll(cfg, "state", now.Add(time.Second)); detailCode(t, err) != "login_poll_busy" {
 		t.Fatalf("poll interval error = %v", err)
 	}
-	if err := a.admitLoginPoll(cfg, "state", now.Add(2*time.Second)); err != nil {
+	release, err = a.admitLoginPoll(cfg, "state", now.Add(2*time.Second))
+	if err != nil {
 		t.Fatalf("poll interval did not expire: %v", err)
 	}
+	release()
 }
 
 func TestAdmissionCapacityFailsNewScopesClosed(t *testing.T) {

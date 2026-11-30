@@ -317,9 +317,8 @@ func (s *Service) refreshAndSaveRecord(ctx context.Context, callbackID string, c
 	}
 	if err := hostAuthSaveCredential(call, rec, nextAuth); err != nil {
 		emitHostLog(call, callbackID, "warn", "WorkBuddy failed to persist refreshed credential", map[string]any{
-			"auth_index": rec.AuthIndex,
-			"auth_id":    rec.Auth.ID,
-			"error":      err.Error(),
+			"site":     rec.Site.id,
+			"decision": "credential_save_failed",
 		})
 	}
 	rec.Auth = nextAuth

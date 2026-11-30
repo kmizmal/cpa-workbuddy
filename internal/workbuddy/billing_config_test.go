@@ -436,7 +436,7 @@ func TestGlobalDailyBonusNoBlindRetryOn500(t *testing.T) {
 	reportCalls := 0
 	h.handler = func(method, reqURL string, body []byte) (int, []byte) {
 		if strings.HasSuffix(reqURL, "/activity/growth/heatmap") {
-			return 200, []byte(`{"code":0,"data":{"cells":[{"date":"2026-11-17","score":0}]}}`)
+			return schedulerHeatmap(t)
 		}
 		if strings.HasSuffix(reqURL, "/v2/report") {
 			reportCalls++

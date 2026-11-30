@@ -54,23 +54,28 @@ type chatMessage struct {
 	toolResult bool
 }
 
-func (s *Service) prepareChat(req executorRequest) (preparedChat, error) {
-	headers, err := (AuthData{ID: req.AuthID, Provider: req.AuthProvider, StorageJSON: req.StorageJSON}).RequestHeaders()
+type chatTarget struct {
+	stored credential
+	site   site
+	model  string
+}
+
+func (s *Service) validateChatTarget(req executorRequest) (chatTarget, error) {
+	stored, chosen, err := (AuthData{ID: req.AuthID, Provider: req.AuthProvider, StorageJSON: req.StorageJSON}).requestCredential()
 	if err != nil {
-		return preparedChat{}, err
-	}
-	stored, _, _, err := credentialFromJSON(req.StorageJSON)
-	if err != nil {
-		return preparedChat{}, err
-	}
-	chosen, err := credentialSite(stored)
-	if err != nil {
-		return preparedChat{}, err
+		return chatTarget{}, err
 	}
 	model, matches := s.resolveChatModel(chosen, req.Model)
 	if !matches {
-		return preparedChat{}, failure("unsupported_model", "model does not belong to the selected WorkBuddy site", 400)
+		return chatTarget{}, failure("unsupported_model", "model does not belong to the selected WorkBuddy site", 400)
 	}
+	return chatTarget{stored: stored, site: chosen, model: model}, nil
+}
+
+// prepareChat translates and encodes payload only after local admission.
+func prepareChat(req executorRequest, target chatTarget) (preparedChat, error) {
+	stored, chosen, model := target.stored, target.site, target.model
+	headers := credentialHeaders(stored, chosen)
 	native := messagesModel(chosen.id, model)
 	format := "openai"
 	if native {

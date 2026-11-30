@@ -88,14 +88,16 @@ func refreshFailure(err error) error {
 	if detail, ok := errors.AsType[*upstreamError](err); ok {
 		withWait := func(code, message string, status int) *Error {
 			waiting := failure(code, message, status)
-			waiting.RetryAfter = detail.retryAfter
-			return waiting
+			return detail.wait.apply(waiting, time.Now())
 		}
 		if detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
 			return withWait("invalid_grant", "WorkBuddy refused the refresh grant; sign in again", 401)
 		}
-		if detail.status == 401 || detail.code == 11001 || detail.code == 12153 {
+		if detail.invalidToken || detail.code == 11001 || detail.code == 12153 {
 			return withWait("refresh_rejected", "WorkBuddy refused the refresh token; sign in again", 401)
+		}
+		if detail.status == 401 {
+			return failure("gateway_rejected", "WorkBuddy gateway rejected the token refresh", 502)
 		}
 		if detail.status == 408 {
 			return withWait("refresh_timeout", "WorkBuddy token refresh timed out", 504)
@@ -178,7 +180,18 @@ func (s *Service) renew(ctx context.Context, auth AuthData, callbackID string, c
 	headers["X-Refresh-Token"] = []string{stored.RefreshToken}
 	headers["X-Auth-Refresh-Source"] = []string{"plugin"}
 	var token tokenData
-	if err := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token); err != nil {
+	scope := "refresh:" + auth.ID
+	check := func() error {
+		if err := s.cooldown.wait(time.Now(), cooldownRefreshRouteKey, cooldownAccountKey(auth.ID), scope); err != nil {
+			return err
+		}
+		return s.risk.check(auth.ID)
+	}
+	if err := request(ctx, chosen, callbackID, call, "POST", "/v2/plugin/auth/token/refresh", headers, []byte("{}"), &token, check); err != nil {
+		if detail, ok := errors.AsType[*upstreamError](err); ok && waitableHTTPStatus(detail.status) {
+			now := time.Now()
+			s.cooldown.hold(now, rateLimitWait(detail.wait, detail.status, now), cooldownRefreshRouteKey, scope)
+		}
 		return AuthData{}, refreshFailure(err)
 	}
 	if !token.valid() {

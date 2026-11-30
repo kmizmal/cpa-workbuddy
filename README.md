@@ -82,12 +82,12 @@ plugins:
 ```
 
 - `cn_model_prefix` / `intl_model_prefix`：分别控制国内 `wb/` 与国际 `wb-ai/` 模型返回前缀（默认均为 `true`）。关闭某站点前缀后，模型列表直接返回原始模型 ID，且请求路由仍向后兼容带该站点前缀的模型名。若两侧同时关闭，同名模型会在国内与国际账号间共同调度。
-- `auto_checkin_enabled` / `auto_checkin_time` / `auto_checkin_auths`：是否开启每日自动签到/成长点亮（默认 `false`，必须显式开启）、每日基准时间（CPA 主机本地时间，24 小时制 `HH:MM`），以及允许自动执行的 `auth_index` 显式列表。例如 `09:00` 对应 `06:00–12:00`；列表内账号每天打乱顺序，在各自时段内独立抽取执行时间，串行执行。`auto_checkin_enabled: true` 但列表为空时调度保持暂停并在面板提示；新增账号不会自动纳入列表，需显式添加后才参与自动执行。窗口内每 5 分钟检查列表内仍启用的账号；过期不补跑。自动提交前复核账号是否仍启用；若已发送但结果不明确，同一轮或同一个 WorkBuddy 日（UTC+8）内不自动换凭证重试。重启后不会重复提交已确认的签到；手动签到与点亮必须指定单个账号，不支持无账号的批量写入。
+- `auto_checkin_enabled` / `auto_checkin_time` / `auto_checkin_auths`：是否开启每日自动签到/成长点亮（默认 `false`，必须显式开启）、每日基准时间（CPA 主机本地时间，24 小时制 `HH:MM`），以及允许自动执行的 `auth_index` 显式列表。例如 `09:00` 对应 `06:00–12:00`；列表内账号每天打乱顺序，在各自时段内独立抽取执行时间，串行执行。`auto_checkin_enabled: true` 但列表为空时调度保持暂停并在面板提示；新增账号不会自动纳入列表，需显式添加后才参与自动执行。窗口内每 5 分钟检查列表内仍启用的账号；过期不补跑。自动提交前复核账号是否仍启用；若已发送但结果不明确，同一轮或同一业务日内不重复写入，也不切换凭证重试。插件使用 UTC+8 核算账本；国际站须有当天可核对的只读记录，其正式业务日契约仍待确认。重启后不会重复提交已确认的签到；手动签到与点亮必须指定单个账号，不支持无账号的批量写入。
 - **控制面板入口**：重启 CPA 后可通过管理页面插件菜单 **WorkBuddy** 或直接访问 `http://<CPA地址>/v0/resource/plugins/cpa-workbuddy/panel`。面板自动同步 CPA 主题并读取当前登录态的 Management Key（独立访问未登录时可在弹窗手动输入），支持查看凭证与剩余积分、按账号执行手动签到以及在线修改配置。
-- **本地持久化**：面板保存的配置写入 `data/cpa-workbuddy/config.json`，重启后优先于 CPA 下发的 YAML；用量统计写入 `data/cpa-workbuddy/usage.json`，保留最近 7 天及最多 500 条请求记录。路径相对 CPA 工作目录，可用 `CPA_WORKBUDDY_CONFIG_PATH` 与 `CPA_WORKBUDDY_USAGE_PATH` 覆盖；删除对应文件即可恢复宿主配置或清空用量。风控状态写入同目录 `risk-state.json`，日常写操作账本写入 `write-ledger.json`；二者属于安全状态，不要随配置清理或改名。首次部署和升级都必须显式初始化 `risk-state.json`（`{"version":1,"accounts":{}}`）并纳入备份；文件缺失、损坏或无法确认持久目录时，所有外发返回 `risk_state_unavailable`，不会把空状态视为新安装。`write-ledger.json` 丢失会导致当日写操作失去去重证据，恢复前应暂停自动写操作。
+- **本地持久化**：面板保存的配置写入 `data/cpa-workbuddy/config.json`，重启后优先于 CPA 下发的 YAML；用量统计写入 `data/cpa-workbuddy/usage.json`，保留最近 7 天及最多 500 条请求记录。路径相对 CPA 工作目录，可用 `CPA_WORKBUDDY_CONFIG_PATH` 与 `CPA_WORKBUDDY_USAGE_PATH` 覆盖；删除对应文件即可恢复宿主配置或清空用量。风控状态写入同目录 `risk-state.json`，日常写操作账本写入 `write-ledger.json`；二者属于安全状态，不要随配置清理或改名。仅在能确认没有历史限制和未核对提交的首次部署或迁移中，由管理员在停机状态显式初始化 `risk-state.json`（`{"version":1,"accounts":{}}`）和 `write-ledger.json`（`{"version":1,"records":{}}`）。二者均须持久化并设为仅 CPA 服务身份可读写（类 Unix 上文件为 `0600`）；停机后备份。`risk-state.json.active` 是单活所有权标记，正常关闭会清除；状态缺失、损坏、非正常关闭或标记失效时阻断外发并返回 `risk_state_unavailable`。账本缺失、损坏或运行中被替换时暂停手动及自动写入；不要删除标记或用空状态覆盖，应先确认没有旧实例运行、核对未结结果并恢复经验证的状态。插件状态与预算按单实例设计，不能据此部署多活。
 
 重启 CPA，在管理页面的插件列表确认 `cpa-workbuddy` 已加载并启用。
-插件复用 CPA 的网络代理、凭证目录及管理鉴权。管理密钥与客户端 API key 分别由 CPA 配置。
+插件复用 CPA 的网络代理、凭证目录及管理鉴权。管理密钥与客户端 API key 分别由 CPA 配置。此分支尚未通过实际部署版的重试、路由或授权验证；上线前须满足源码仓库 `docs/host-contract-matrix.md` 的宿主契约门禁。静态面板页面可加载并不意味着业务管理路径已授权。
 
 ## 登录与使用
 
@@ -155,7 +155,7 @@ volumes:
 
 Linux amd64 容器对应的宿主文件为 `./plugins/linux/amd64/cpa-workbuddy.so`。在 CPA 配置中填写 `dir: "/CLIProxyAPI/plugins"`，并启用上述两个开关；保留 CPA 的配置和凭证目录持久卷。
 
-插件配置与用量文件默认写在容器内 CPA 工作目录的 `data/cpa-workbuddy/` 下；需要跨容器重建保留时，将该目录挂载到持久卷，或用 `CPA_WORKBUDDY_CONFIG_PATH` / `CPA_WORKBUDDY_USAGE_PATH` 指向已挂载路径。
+插件配置、用量及安全状态默认写在容器内 CPA 工作目录的 `data/cpa-workbuddy/` 下。必须将安全状态目录挂载到持久卷并遵循前述初始化与恢复规则。使用 `CPA_WORKBUDDY_CONFIG_PATH` 指向其他路径时，安全状态跟随配置文件所在目录；`CPA_WORKBUDDY_USAGE_PATH` 仅改变用量文件。
 
 容器内运行 CPA，浏览器登录在你自己的电脑上完成。选择与容器架构匹配的 Linux 包；Linux 发布包使用 glibc，Alpine / musl 环境需使用匹配环境构建的产物。
 

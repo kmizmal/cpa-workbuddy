@@ -50,7 +50,11 @@ func TestChatAdmissionRejectsBeforeHostOpen(t *testing.T) {
 		done <- err
 	}()
 	<-entered
-	_, err := invoke(s, context.Background(), "executor.execute", req, call)
+	// A rejected request should not get as far as translating its payload.
+	candidate := chatWireRequest(parsedIdentity(t, "workbuddy", ""), false)
+	candidate["Payload"] = []byte(`{"messages":false}`)
+	_, err := invoke(s, context.Background(), "executor.execute", candidate, call)
+	close(release)
 	var detail *workbuddy.Error
 	if !errors.As(err, &detail) || detail.Code != "local_concurrency_busy" || detail.HTTPStatus != 429 {
 		t.Fatalf("second request error = %v", err)
@@ -58,7 +62,6 @@ func TestChatAdmissionRejectsBeforeHostOpen(t *testing.T) {
 	if got := opens.Load(); got != 1 {
 		t.Fatalf("host opens = %d, want 1", got)
 	}
-	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("first request: %v", err)
 	}

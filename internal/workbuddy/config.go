@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,6 +40,7 @@ type PluginConfig struct {
 	ChatAuthPerMinute      int `json:"chat_auth_per_minute" yaml:"chat_auth_per_minute"`
 	LoginStartPerMinute    int `json:"login_start_per_minute" yaml:"login_start_per_minute"`
 	LoginPollPerMinute     int `json:"login_poll_per_minute" yaml:"login_poll_per_minute"`
+	LoginPollConcurrency   int `json:"login_poll_concurrency" yaml:"login_poll_concurrency"`
 	LoginPollMinIntervalMS int `json:"login_poll_min_interval_ms" yaml:"login_poll_min_interval_ms"`
 	AdmissionMaxKeys       int `json:"admission_max_keys" yaml:"admission_max_keys"`
 }
@@ -69,6 +71,7 @@ func DefaultPluginConfig() PluginConfig {
 		ChatAuthPerMinute:      8,
 		LoginStartPerMinute:    12,
 		LoginPollPerMinute:     120,
+		LoginPollConcurrency:   4,
 		LoginPollMinIntervalMS: 2000,
 		AdmissionMaxKeys:       4096,
 	}
@@ -119,6 +122,7 @@ func AllConfigFields() []ConfigField {
 		ConfigField{Name: "chat_auth_per_minute", Type: "number", Default: 8, Description: "Per-minute chat admission budget per account"},
 		ConfigField{Name: "login_start_per_minute", Type: "number", Default: 12, Description: "Browser login starts per minute per instance"},
 		ConfigField{Name: "login_poll_per_minute", Type: "number", Default: 120, Description: "Browser login polls per minute per instance"},
+		ConfigField{Name: "login_poll_concurrency", Type: "number", Default: 4, Description: "Maximum concurrent browser login polls per instance"},
 		ConfigField{Name: "login_poll_min_interval_ms", Type: "number", Default: 2000, Description: "Minimum interval between polls of one login session"},
 	)
 }
@@ -181,6 +185,7 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 		{"chat_auth_per_minute", cfg.ChatAuthPerMinute, 1, 32},
 		{"login_start_per_minute", cfg.LoginStartPerMinute, 1, 60},
 		{"login_poll_per_minute", cfg.LoginPollPerMinute, 1, 600},
+		{"login_poll_concurrency", cfg.LoginPollConcurrency, 1, 16},
 		{"login_poll_min_interval_ms", cfg.LoginPollMinIntervalMS, 1000, 10000},
 		{"admission_max_keys", cfg.AdmissionMaxKeys, 256, 65536},
 	} {
@@ -201,7 +206,9 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 func (s *Service) Config() PluginConfig {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
-	return s.cfg
+	cfg := s.cfg
+	cfg.AutoCheckinAuths = slices.Clone(cfg.AutoCheckinAuths)
+	return cfg
 }
 
 // DefaultConfigPath returns the standalone JSON config file path.

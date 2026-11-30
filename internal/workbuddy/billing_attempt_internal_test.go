@@ -1,24 +1,24 @@
 package workbuddy
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
 
-func TestDailyWriteMayHaveSentDistinguishesPreSendFailures(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "success", err: nil, want: true},
-		{name: "risk state", err: riskUnavailable(), want: false},
-		{name: "account restricted", err: failure("account_restricted", "restricted", 403), want: false},
-		{name: "host unavailable", err: failure("host_unavailable", "unavailable", 503), want: false},
-		{name: "host callback failure", err: failure("host_http_failed", "failed", 502), want: true},
-		{name: "upstream response", err: &apiCallError{status: 500, message: "upstream"}, want: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if got := dailyWriteMayHaveSent(test.err); got != test.want {
-				t.Fatalf("dailyWriteMayHaveSent(%v) = %v; want %v", test.err, got, test.want)
-			}
-		})
+func TestDailySubmissionRefusesStaleReservation(t *testing.T) {
+	w := dailyWriteSubmission{ledger: newWriteLedger(""), authID: "workbuddy-" + strings.Repeat("a", 64), action: "checkin"}
+	rec := hostAuthRecord{Auth: AuthData{ID: w.authID}}
+	reservedAt := time.Date(2026, 11, 30, 15, 59, 59, 0, time.UTC)
+	if err := w.reserve(rec, reservedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.markSent(reservedAt.Add(time.Second)); !errors.Is(err, errDailyBusinessDayChanged) || !w.sentAt.IsZero() {
+		t.Fatalf("stale reservation: sent at %v, err %v", w.sentAt, err)
+	}
+	w.settle(w.result(DailyActionResult{}, errDailyBusinessDayChanged))
+	if len(w.ledger.records) != 0 {
+		t.Fatal("a request not sent must not leave an uncertain reservation")
 	}
 }

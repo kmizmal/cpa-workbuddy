@@ -492,11 +492,10 @@ func (s *Service) fetchAccountModels(ctx context.Context, callbackID string, cal
 		if hErr != nil {
 			return nil, hErr
 		}
-		if err := s.risk.check(r.Auth.ID); err != nil {
-			return nil, err
-		}
 		var cfg json.RawMessage
-		if reqErr := request(ctx, r.Site, callbackID, call, http.MethodGet, "/v3/config", headers, nil, &cfg); reqErr != nil {
+		if reqErr := request(ctx, r.Site, callbackID, call, http.MethodGet, "/v3/config", headers, nil, &cfg, func() error {
+			return s.risk.check(r.Auth.ID)
+		}); reqErr != nil {
 			return nil, reqErr
 		}
 		return cfg, nil
@@ -531,8 +530,8 @@ func (s *Service) fetchAccountModels(ctx context.Context, callbackID string, cal
 	if nextAuth, aErr := authFromCredential(rec.Stored, rec.Auth.Metadata); aErr == nil {
 		if saveErr := hostAuthSaveCredential(call, rec, nextAuth); saveErr != nil {
 			emitHostLog(call, callbackID, "warn", "WorkBuddy failed to persist model snapshot", map[string]any{
-				"auth_index": rec.AuthIndex,
-				"error":      saveErr.Error(),
+				"site":     rec.Site.id,
+				"decision": "model_snapshot_save_failed",
 			})
 		}
 	}
