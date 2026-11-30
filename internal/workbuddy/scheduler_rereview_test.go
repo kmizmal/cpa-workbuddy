@@ -89,8 +89,8 @@ func TestAutomaticDailyActionsRequeueAfterTemporaryDisable(t *testing.T) {
 		h.mu.Unlock()
 		time.Sleep(3*time.Hour + time.Second)
 		synctest.Wait()
-		if probes != 2 || submissions != 1 {
-			t.Errorf("after re-enable: got %d probes/%d submissions, want 2/1 (uncertain attempt must not be retried)", probes, submissions)
+		if probes != 3 || submissions != 2 {
+			t.Errorf("after re-enable: got %d probes/%d submissions, want 3/2 (pre-send disable must requeue, not count as uncertain)", probes, submissions)
 		}
 	})
 }

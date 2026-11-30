@@ -84,7 +84,7 @@ plugins:
 - `cn_model_prefix` / `intl_model_prefix`：分别控制国内 `wb/` 与国际 `wb-ai/` 模型返回前缀（默认均为 `true`）。关闭某站点前缀后，模型列表直接返回原始模型 ID，且请求路由仍向后兼容带该站点前缀的模型名。若两侧同时关闭，同名模型会在国内与国际账号间共同调度。
 - `auto_checkin_enabled` / `auto_checkin_time` / `auto_checkin_auths`：是否开启每日自动签到/成长点亮（默认 `false`，必须显式开启）、每日基准时间（CPA 主机本地时间，24 小时制 `HH:MM`），以及允许自动执行的 `auth_index` 显式列表。例如 `09:00` 对应 `06:00–12:00`；列表内账号每天打乱顺序，在各自时段内独立抽取执行时间，串行执行。`auto_checkin_enabled: true` 但列表为空时调度保持暂停并在面板提示；新增账号不会自动纳入列表，需显式添加后才参与自动执行。窗口内每 5 分钟检查列表内仍启用的账号；过期不补跑。自动提交前复核账号是否仍启用；若已发送但结果不明确，同一轮或同一个 WorkBuddy 日（UTC+8）内不自动换凭证重试。重启后不会重复提交已确认的签到；手动签到与点亮必须指定单个账号，不支持无账号的批量写入。
 - **控制面板入口**：重启 CPA 后可通过管理页面插件菜单 **WorkBuddy** 或直接访问 `http://<CPA地址>/v0/resource/plugins/cpa-workbuddy/panel`。面板自动同步 CPA 主题并读取当前登录态的 Management Key（独立访问未登录时可在弹窗手动输入），支持查看凭证与剩余积分、按账号执行手动签到以及在线修改配置。
-- **本地持久化**：面板保存的配置写入 `data/cpa-workbuddy/config.json`，重启后优先于 CPA 下发的 YAML；用量统计写入 `data/cpa-workbuddy/usage.json`，保留最近 7 天及最多 500 条请求记录。路径相对 CPA 工作目录，可用 `CPA_WORKBUDDY_CONFIG_PATH` 与 `CPA_WORKBUDDY_USAGE_PATH` 覆盖；删除对应文件即可恢复宿主配置或清空用量。
+- **本地持久化**：面板保存的配置写入 `data/cpa-workbuddy/config.json`，重启后优先于 CPA 下发的 YAML；用量统计写入 `data/cpa-workbuddy/usage.json`，保留最近 7 天及最多 500 条请求记录。路径相对 CPA 工作目录，可用 `CPA_WORKBUDDY_CONFIG_PATH` 与 `CPA_WORKBUDDY_USAGE_PATH` 覆盖；删除对应文件即可恢复宿主配置或清空用量。风控状态写入同目录 `risk-state.json`，日常写操作账本写入 `write-ledger.json`；二者属于安全状态，不要随配置清理或改名。已有配置但缺少 `risk-state.json` 会被视为无法确认的升级状态，所有外发返回 `risk_state_unavailable`，须由运维在确认持久目录后初始化 `{"version":1,"accounts":{}}` 并纳入备份；`write-ledger.json` 丢失会导致当日写操作失去去重证据，恢复前应暂停自动写操作。
 
 重启 CPA，在管理页面的插件列表确认 `cpa-workbuddy` 已加载并启用。
 插件复用 CPA 的网络代理、凭证目录及管理鉴权。管理密钥与客户端 API key 分别由 CPA 配置。

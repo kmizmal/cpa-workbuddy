@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -1014,8 +1015,8 @@ func (s *Service) executeCNCheckin(ctx context.Context, callbackID string, call 
 	}
 
 	var got cnCheckinResultDTO
-	res.attempted = true
 	_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, cnDailyCheckinPath, []byte("{}"), &got)
+	res.attempted = dailyWriteMayHaveSent(err)
 	res.PerformedAt = time.Now().UTC()
 	if err == nil {
 		res.Outcome = "claimed"
@@ -1137,8 +1138,8 @@ func (s *Service) executeGlobalDailyBonus(ctx context.Context, callbackID string
 
 	// Never retry /v2/report on ambiguous failures, including auth failures:
 	// the event may already have been counted upstream.
-	res.attempted = true
 	_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, intlReportPath, payload, nil)
+	res.attempted = dailyWriteMayHaveSent(err)
 	res.PerformedAt = time.Now().UTC()
 	if err != nil {
 		res.Outcome = "failed"
@@ -1263,6 +1264,23 @@ type scheduledSubmission struct {
 	uncertain bool
 }
 
+// dailyWriteMayHaveSent reports whether a daily write error can have reached
+// the host HTTP boundary. Pre-send admission and state failures must not create
+// a durable "uncertain" record that blocks a later legitimate attempt.
+func dailyWriteMayHaveSent(err error) bool {
+	if err == nil {
+		return true
+	}
+	if detail, ok := errors.AsType[*Error](err); ok {
+		switch detail.Code {
+		case "risk_state_unavailable", "write_ledger_unavailable", "account_restricted",
+			"host_unavailable", "invalid_credentials", "account_unavailable", "service_closed":
+			return false
+		}
+	}
+	return true
+}
+
 func dailySubmissionRejected(path string, err error) bool {
 	apiErr, ok := err.(*apiCallError)
 	if !ok || apiErr.unreadable {
@@ -1314,9 +1332,8 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 		if err := submit.before(); err != nil {
 			return nil, err
 		}
-		submit.startedAt = time.Now()
 		defer func() {
-			if resultErr != nil && !dailySubmissionRejected(path, resultErr) {
+			if !submit.startedAt.IsZero() && resultErr != nil && !dailySubmissionRejected(path, resultErr) {
 				submit.uncertain = true
 				// Do not expose this as a retryable API error to the existing
 				// daily action flow. The host may have sent the mutation.
@@ -1326,6 +1343,9 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 	}
 	if err := risk.check(rec.Auth.ID); err != nil {
 		return nil, err
+	}
+	if submit != nil {
+		submit.startedAt = time.Now()
 	}
 	reply, err := call("host.http.do", rawReq)
 	// Cancellation stops future requests, but must not erase an explicit
