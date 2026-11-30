@@ -87,6 +87,9 @@ func (s *Service) discoverModels(ctx context.Context, req authModelRequest, call
 	if err != nil {
 		return result, err
 	}
+	if err := s.risk.check(auth.ID); err != nil {
+		return result, err
+	}
 	var config json.RawMessage
 	err = request(ctx, chosen, req.HostCallbackID, call, "GET", "/v3/config", headers, nil, &config)
 	if ctx.Err() != nil {

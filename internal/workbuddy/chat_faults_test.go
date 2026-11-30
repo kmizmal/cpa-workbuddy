@@ -17,11 +17,27 @@ func TestExecutionFaultClassesAndSafeRetryHints(t *testing.T) {
 		body, retry, code, upstream string
 		wantStatus                  int
 	}{
-		{"restriction", 403, `{"code":11140,"msg":"request illegal","account":{"access_token":"private-access"}}`, "", "account_restricted", "11140", 403},
-		{"credits", 400, `{"error":{"data":{"code":"14018"}}}`, "", "credit_package_exhausted", "14018", 400},
+		{"policy", 403, `{"code":11140,"msg":"request illegal","account":{"access_token":"private-access"}}`, "", "policy_reject", "11140", 403},
+		{"conflicting-auth-business", 400, `{"code":11140,"error":{"code":"invalid_token"}}`, "", "upstream_error_ambiguous", "", 400},
+		{"restriction", 403, `{"code":11140,"msg":"  Account has been\u00a0restricted due to unusual activity  "}`, "", "account_restricted", "11140", 403},
+		{"display-without-code", 403, `{"message":"Account has been restricted due to unusual activity"}`, "", "upstream_permission_denied", "", 403},
+		{"quoted-display", 403, `{"code":11140,"msg":"Request rejected: Account has been restricted due to unusual activity"}`, "", "policy_reject", "11140", 403},
+		{"ignored-data", 403, `{"code":11140,"data":{"message":"Account has been restricted due to unusual activity"}}`, "", "policy_reject", "11140", 403},
+		{"duplicate-code", 403, `{"code":6004,"code":11140,"msg":"Account has been restricted due to unusual activity"}`, "", "upstream_error_ambiguous", "", 403},
+		{"conflicting-code", 403, `{"code":6004,"error":{"code":11140,"message":"Account has been restricted due to unusual activity"}}`, "", "upstream_error_ambiguous", "", 403},
+		{"conflicting-root-code", 403, `{"code":11140,"internal_code":6004,"msg":"Account has been restricted due to unusual activity"}`, "", "upstream_error_ambiguous", "", 403},
+		{"trailing-json", 403, `{"code":11140,"msg":"Account has been restricted due to unusual activity"}{}`, "", "upstream_permission_denied", "", 403},
+		{"account-throttle", 429, `{"code":6004,"msg":"Account has been restricted due to unusual activity"}`, "7", "soft_rate_limit", "6004", 429},
+		{"model-busy", 429, `{"code":14003}`, "", "model_busy", "14003", 429},
+		{"credits-http", 402, `{"code":14003}`, "", "credit_package_exhausted", "14003", 402},
+		{"credits", 400, `{"code":"14018"}`, "", "credit_package_exhausted", "14018", 400},
+		{"ignore-uncontracted-envelope", 400, `{"error":{"data":{"code":"14018"}}}`, "", "upstream_http_failed", "", 400},
+		{"channel", 400, `{"code":11128}`, "", "channel_rejected", "11128", 400},
+		{"continuation", 400, `{"code":11153}`, "", "tool_continuation_rejected", "11153", 400},
+		{"gateway", 401, `<html>private upstream</html>`, "", "gateway_rejected", "", 502},
 		{"version", 400, `{"code":10085,"msg":"private response"}`, "", "client_version_rejected", "10085", 502},
 		{"context", 400, `{"error":{"code":"context_length_exceeded","message":"private request"}}`, "", "context_length_exceeded", "", 400},
-		{"permission", 403, `{"code":11170,"msg":"model access denied"}`, "", "model_permission_denied", "11170", 403},
+		{"permission", 403, `{"code":11170,"msg":"model access denied"}`, "", "upstream_permission_denied", "11170", 403},
 		{"rate", 429, `{"error":{"message":"private-access private-refresh private-state"}}`, "7", "rate_limit_exceeded", "", 429},
 		{"server", 503, `{"error":{"message":"private upstream"}}`, "0", "upstream_unavailable", "", 503},
 		{"timeout", 504, `{"msg":"private upstream"}`, "invalid", "upstream_timeout", "", 504},
@@ -62,6 +78,30 @@ func TestExecutionFaultClassesAndSafeRetryHints(t *testing.T) {
 				t.Fatalf("error=%v calls=%d/%d/%d", err, opens, closes, reads)
 			}
 		})
+	}
+}
+
+func TestExecutionErrorReadStopsWhenCallbackDoesNotProgress(t *testing.T) {
+	s := workbuddy.New()
+	defer s.Close()
+	reads, closes := 0, 0
+	_, err := invoke(s, context.Background(), "executor.execute", chatWireRequest(parsedIdentity(t, "workbuddy", ""), false), func(method string, _ []byte) ([]byte, error) {
+		switch method {
+		case "host.http.do_stream":
+			return []byte(`{"ok":true,"result":{"status_code":503,"stream_id":"stalled-error"}}`), nil
+		case "host.http.stream_read":
+			reads++
+			return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"payload": []byte{}, "done": false}})
+		case "host.http.stream_close":
+			closes++
+			return []byte(`{"ok":true,"result":{}}`), nil
+		default:
+			return nil, errors.New("unexpected stalled callback")
+		}
+	})
+	detail, ok := errors.AsType[*workbuddy.Error](err)
+	if !ok || detail.Code != "upstream_unavailable" || reads != 128 || closes != 1 {
+		t.Fatalf("err=%v reads=%d closes=%d", err, reads, closes)
 	}
 }
 

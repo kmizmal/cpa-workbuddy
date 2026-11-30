@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cpa-workbuddy/internal/workbuddy"
@@ -355,6 +356,7 @@ func TestPendingPollsRetainTokenAndOnlyKnownFailuresWait(t *testing.T) {
 		if got := poll(t, s, context.Background(), flow.State, call); got.Status != "pending" || strings.Contains(got.Message, "secret") {
 			t.Fatal("known pending or transient response did not wait safely")
 		}
+		time.Sleep(2100 * time.Millisecond)
 	}
 	got := poll(t, s, context.Background(), flow.State, call)
 	if got.Status != "success" || tokens != 4 || accounts != 4 {
@@ -550,8 +552,11 @@ func TestSameSessionPollsSerializeAndDeliverCredentialsOnce(t *testing.T) {
 			ready.Done()
 			value, err := invoke(s, context.Background(), "auth.login.poll", map[string]any{"Provider": "workbuddy", "State": flow.State}, call)
 			if err != nil {
-				t.Error(err)
-				results <- workbuddy.PollResponse{}
+				var detail *workbuddy.Error
+				if !errors.As(err, &detail) || detail.Code != "login_poll_busy" {
+					t.Error(err)
+				}
+				results <- workbuddy.PollResponse{Status: "error"}
 				return
 			}
 			results <- value.(workbuddy.PollResponse)
@@ -722,30 +727,45 @@ func TestIdentifierRejectsInvalidJSON(t *testing.T) {
 }
 
 func TestSessionAdmissionLimitRecoversAfterCancellation(t *testing.T) {
-	s := workbuddy.New()
-	defer s.Close()
-	calls := 0
-	call := host(t, func(req httpRequest) ([]byte, error) {
-		calls++
-		return success(stateReply("workbuddy"))
+	synctest.Test(t, func(t *testing.T) {
+		s := workbuddy.New()
+		defer s.Close()
+		cfg := s.Config()
+		cfg.LoginStartPerMinute = 60
+		if err := s.UpdateConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		call := host(t, func(req httpRequest) ([]byte, error) {
+			calls++
+			return success(stateReply("workbuddy"))
+		})
+		first := begin(t, s, "workbuddy", call)
+		for range 59 {
+			begin(t, s, "workbuddy", call)
+		}
+		time.Sleep(61 * time.Second)
+		for range 60 {
+			begin(t, s, "workbuddy", call)
+		}
+		time.Sleep(61 * time.Second)
+		for range 8 {
+			begin(t, s, "workbuddy", call)
+		}
+		_, err := invoke(s, context.Background(), "auth.login.start", map[string]any{"Provider": "workbuddy", "Metadata": map[string]any{"site": "workbuddy"}}, call)
+		busy, ok := err.(*workbuddy.Error)
+		if !ok || busy.Code != "login_busy" || busy.HTTPStatus != 429 || calls != 128 {
+			t.Fatal("session limit did not return an explicit busy error before creating more upstream states")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if got := poll(t, s, ctx, first.State, nil); got.Status != "error" {
+			t.Fatal("cancelled login did not release its session")
+		}
+		if flow := begin(t, s, "workbuddy", call); flow.State == "" || calls != 129 {
+			t.Fatal("released session capacity did not admit a new login")
+		}
 	})
-	first := begin(t, s, "workbuddy", call)
-	for range 127 {
-		begin(t, s, "workbuddy", call)
-	}
-	_, err := invoke(s, context.Background(), "auth.login.start", map[string]any{"Provider": "workbuddy", "Metadata": map[string]any{"site": "workbuddy"}}, call)
-	busy, ok := err.(*workbuddy.Error)
-	if !ok || busy.Code != "login_busy" || busy.HTTPStatus != 429 || calls != 128 {
-		t.Fatal("session limit did not return an explicit busy error before creating more upstream states")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if got := poll(t, s, ctx, first.State, nil); got.Status != "error" {
-		t.Fatal("cancelled login did not release its session")
-	}
-	if flow := begin(t, s, "workbuddy", call); flow.State == "" || calls != 129 {
-		t.Fatal("released session capacity did not admit a new login")
-	}
 }
 
 func TestLoginEntriesSelectSiteAndRejectCrossSitePolling(t *testing.T) {

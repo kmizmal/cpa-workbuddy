@@ -156,7 +156,12 @@ func TestChatRejectionReturnsToManagerWithoutPluginRefresh(t *testing.T) {
 				return h.call(method, raw)
 			}
 			_, err := invoke(s, context.Background(), "executor.execute", chatWireRequest(auth, false), call)
-			if detail, ok := errors.AsType[*workbuddy.Error](err); !ok || detail.HTTPStatus != status {
+			want := status
+			if status == 401 {
+				// An unproven 401 must not be handed to Manager as invalid credentials.
+				want = 502
+			}
+			if detail, ok := errors.AsType[*workbuddy.Error](err); !ok || detail.HTTPStatus != want || (status == 401 && detail.Code != "gateway_rejected") {
 				t.Fatalf("chat HTTP%d rejection = %v", status, err)
 			}
 			if len(h.opens) != 1 || len(h.refreshes) != 0 || h.saves != 0 {

@@ -142,6 +142,13 @@ func (s *Service) renew(ctx context.Context, auth AuthData, callbackID string, c
 	if err != nil {
 		return AuthData{}, err
 	}
+	headers, err := auth.RequestHeaders()
+	if err != nil {
+		return AuthData{}, err
+	}
+	if err := s.risk.check(auth.ID); err != nil {
+		return AuthData{}, err
+	}
 	for key, result := range account.results {
 		if time.Since(result.at) >= refreshResultLifetime {
 			delete(account.results, key)
@@ -159,10 +166,6 @@ func (s *Service) renew(ctx context.Context, auth AuthData, callbackID string, c
 		return AuthData{}, failure("refresh_expired", "WorkBuddy refresh token has expired; sign in again", 401)
 	}
 	chosen, err := credentialSite(stored)
-	if err != nil {
-		return AuthData{}, err
-	}
-	headers, err := auth.RequestHeaders()
 	if err != nil {
 		return AuthData{}, err
 	}

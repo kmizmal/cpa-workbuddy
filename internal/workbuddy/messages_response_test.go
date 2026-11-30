@@ -197,6 +197,8 @@ func TestNativeMessagesResponseRejectsMalformedAndIncompleteStates(t *testing.T)
 		{"malformed-json", responseFrame(`{"type":"message_start","secret":"private-stream-secret"`), "upstream_stream_malformed"},
 		{"invalid-utf8", responseFrame("{\"type\":\"ping\",\"x\":\"\xff\"}"), "upstream_stream_malformed"},
 		{"native-error", messagesResponseFrame("error", `{"type":"error","error":{"type":"overloaded_error","message":"private-stream-secret"}}`), "upstream_stream_error"},
+		{"error-after-fragment", start + responseFrame(`{"code":11140,"msg":"Account has been restricted due to unusual activity"}`) + finish + stop, "upstream_stream_error"},
+		{"duplicate-error-disguised-as-success", start + finish + responseFrame(`{"type":"error","type":"message_stop"}`), "upstream_stream_malformed"},
 		{"version-error", messagesResponseFrame("error", `{"error":{"code":"10085","message":"private-stream-secret"}}`), "upstream_client_version_rejected"},
 		{"negative-usage", start + messagesResponseFrame("message_delta", strings.Replace(messagesResponseFinish, `"output_tokens":11`, `"output_tokens":-1`, 1)), "upstream_stream_malformed"},
 		{"null-usage", start + messagesResponseFrame("message_delta", strings.Replace(messagesResponseFinish, `"output_tokens":11`, `"output_tokens":null`, 1)), "upstream_stream_malformed"},

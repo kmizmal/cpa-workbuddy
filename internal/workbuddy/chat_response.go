@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"sort"
-	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -78,11 +76,11 @@ func consumeChatStream(read func() ([]byte, bool, error), model string, toolName
 			}
 			return nil
 		}
-		var chunk map[string]json.RawMessage
-		if !utf8.Valid(payload) || json.Unmarshal(payload, &chunk) != nil || chunk == nil {
+		chunk, duplicate := decodeChatObject(payload)
+		if chunk == nil || duplicate {
 			return malformed()
 		}
-		if eventName == "error" || chatHasJSONValue(chunk["error"]) || chatHasErrorCode(chunk["code"]) {
+		if eventName == "error" || chatHasJSONValue(chunk["error"]) || chatHasErrorCode(chunk["code"]) || chatJSONTypeIsError(chunk["type"]) {
 			if chatClientRejected(chunk) {
 				return failure("upstream_client_version_rejected", "WorkBuddy client version rejected", 502)
 			}
@@ -348,24 +346,26 @@ func chatEmptyFunctionCall(raw json.RawMessage) bool {
 	return true
 }
 
+func chatJSONTypeIsError(raw json.RawMessage) bool {
+	var value string
+	return json.Unmarshal(raw, &value) == nil && strings.EqualFold(strings.TrimSpace(value), "error")
+}
+
 func chatHasErrorCode(raw json.RawMessage) bool {
 	return chatHasJSONValue(raw) && !bytes.Equal(bytes.TrimSpace(raw), []byte("0")) && !bytes.Equal(bytes.TrimSpace(raw), []byte(`"0"`))
 }
 
 func chatClientRejected(value map[string]json.RawMessage) bool {
-	for _, key := range []string{"code", "error_code"} {
-		var number json.Number
-		if json.Unmarshal(value[key], &number) == nil && number.String() == strconv.Itoa(10085) {
-			return true
-		}
+	root := chatErrorCode(value["code"])
+	nested, duplicate := decodeChatObject(value["error"])
+	inner := chatErrorCode(nested["code"])
+	if duplicate || (root != "" && inner != "" && root != inner) {
+		return false
 	}
-	for _, key := range []string{"error", "data"} {
-		var nested map[string]json.RawMessage
-		if json.Unmarshal(value[key], &nested) == nil && nested != nil && chatClientRejected(nested) {
-			return true
-		}
+	if len(value["code"]) != 0 {
+		return root == "10085"
 	}
-	return false
+	return inner == "10085"
 }
 
 // Match encoding/json's string escaping while counting fragments, so repeated

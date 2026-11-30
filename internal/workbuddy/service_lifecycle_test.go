@@ -267,6 +267,11 @@ func TestServiceCloseRacesSynchronousAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, raw, delegate := lifecycleFixture(t, "auth.login.start")
 		defer s.Close()
+		cfg := s.Config()
+		cfg.LoginStartPerMinute = 60
+		if err := s.UpdateConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
 		start := make(chan struct{})
 		release := make(chan struct{})
 		var releaseOnce sync.Once

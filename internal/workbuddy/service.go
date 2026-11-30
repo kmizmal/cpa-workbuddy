@@ -93,15 +93,14 @@ type session struct {
 // Service owns login sessions and admitted authentication, model, and execution
 // work. Network transport and credential persistence belong to the CPA host.
 type Service struct {
-	mu            sync.Mutex
-	closed        bool
-	closeOnce     sync.Once
-	sessions      map[string]*session
-	execCtx       context.Context
-	cancelExec    context.CancelFunc
-	jobs          sync.WaitGroup
-	refreshes     map[string]*refreshAccount
-	compatibility chatCompatibility
+	mu         sync.Mutex
+	closed     bool
+	closeOnce  sync.Once
+	sessions   map[string]*session
+	execCtx    context.Context
+	cancelExec context.CancelFunc
+	jobs       sync.WaitGroup
+	refreshes  map[string]*refreshAccount
 
 	cfgMu        sync.RWMutex
 	cfg          PluginConfig
@@ -115,6 +114,8 @@ type Service struct {
 	schedWake    chan struct{}
 	schedState   SchedulerStatus
 	usage        *usageTracker
+	risk         *riskState
+	admission    *admission
 }
 
 func New() *Service {
@@ -136,6 +137,8 @@ func New() *Service {
 	if usagePath := DefaultUsagePath(); usagePath != "" {
 		_ = s.usage.setPathAndLoad(usagePath)
 	}
+	s.risk = newRiskState(s.configPath)
+	s.admission = newAdmission()
 	return s
 }
 
@@ -157,7 +160,9 @@ func (s *Service) Close() {
 		s.mu.Lock()
 		s.refreshes = nil
 		s.mu.Unlock()
-		s.compatibility.clear()
+		if s.risk != nil {
+			s.risk.close()
+		}
 	})
 }
 
@@ -302,6 +307,9 @@ func (s *Service) start(ctx context.Context, req loginRequest, call func(string,
 	if err != nil {
 		return nil, err
 	}
+	if err := s.admission.admitLoginStart(s.Config(), time.Now()); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	full := len(s.sessions) >= maxSessions
 	s.mu.Unlock()
@@ -383,6 +391,9 @@ func (s *Service) discard(state string, sess *session) {
 	if s.sessions[state] == sess {
 		delete(s.sessions, state)
 	}
+	if s.admission != nil {
+		s.admission.forgetSession(state)
+	}
 	sess.cancel()
 	if sess.timer != nil {
 		sess.timer.Stop()
@@ -406,6 +417,9 @@ func (s *Service) poll(ctx context.Context, req loginRequest, call func(string, 
 	}
 	if chosen.id != sess.site.id {
 		return nil, failure("invalid_site", "poll provider must match the login site", 400)
+	}
+	if err := s.admission.admitLoginPoll(s.Config(), req.State, time.Now()); err != nil {
+		return nil, err
 	}
 	select {
 	case sess.gate <- struct{}{}:

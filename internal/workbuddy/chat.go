@@ -140,193 +140,186 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 	if err != nil {
 		return nil, err
 	}
-	signatureCorrected := false
-	const maxChatAttempts = 4
-	for range maxChatAttempts {
-		var opened struct {
-			StatusCode int                 `json:"status_code"`
-			Headers    map[string][]string `json:"headers"`
-			StreamID   string              `json:"stream_id"`
-		}
-		if err := hostRPC(call, "host.http.do_stream", prepared.request, &opened); err != nil {
-			finish()
-			return nil, err
-		}
-		if opened.StreamID == "" {
-			finish()
-			return nil, failure("host_callback_failed", "host returned no upstream stream ID", 502)
-		}
-		lease := &chatLease{call: call, upstream: opened.StreamID, callbackID: req.HostCallbackID}
-		if streaming {
-			lease.downstream = req.StreamID
-		}
-		cancelled := make(chan struct{})
-		stopCancel := context.AfterFunc(ctx, func() {
-			defer close(cancelled)
-			cancelErr := failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408)
-			if err := lease.closeUpstream(); err != nil {
-				lease.reportCleanup("upstream", err)
-			}
-			if err := lease.closeDownstream(cancelErr); err != nil {
-				lease.reportCleanup("downstream", err)
-			}
-		})
-		cleanup := func() error {
-			upErr := lease.closeUpstream()
-			if !stopCancel() {
-				<-cancelled
-			}
-			return upErr
-		}
-		if opened.StatusCode < 200 || opened.StatusCode >= 300 {
-			// Error contents stay bounded and private, including the first 401.
-			var body []byte
-			var readErr error
-			for len(body) < chatErrorLimit {
-				chunk, done, err := lease.read(ctx)
-				if err != nil {
-					readErr = err
-					break
-				}
-				remaining := chatErrorLimit - len(body)
-				if len(chunk) > remaining {
-					chunk = chunk[:remaining]
-				}
-				body = append(body, chunk...)
-				if done {
-					break
-				}
-			}
-			closeErr := cleanup()
-			if readErr != nil {
-				finish()
-				return nil, errors.Join(chatHTTPFailure(opened.StatusCode, opened.Headers, body), readErr, closeErr)
-			}
-			if closeErr != nil {
-				lease.reportCleanup("upstream", closeErr)
-			}
-			if prepared.messages && !signatureCorrected && messagesSignatureRejected(body) {
-				rewritten, changed, err := dropMessagesThinking(prepared.request.Body, true)
-				if err != nil {
-					finish()
-					return nil, errors.Join(err, closeErr)
-				}
-				if changed {
-					prepared.request.Body = rewritten
-					signatureCorrected = true
-					continue
-				}
-			}
-			refused, afterTools := chatCorrectionSignals(opened.StatusCode, body)
-			changed, err := prepared.correct(refused, afterTools)
-			if err != nil {
-				finish()
-				return nil, errors.Join(err, closeErr)
-			}
-			if changed {
-				if err := prepared.encodeBody(); err != nil {
-					finish()
-					return nil, errors.Join(err, closeErr)
-				}
-				continue
-			}
-			finish()
-			return nil, errors.Join(chatHTTPFailure(opened.StatusCode, opened.Headers, body), closeErr)
-		}
-		if ctx.Err() != nil {
-			closeErr := cleanup()
-			finish()
-			return nil, errors.Join(failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408), closeErr)
-		}
-		if !prepared.messages {
-			s.compatibility.remember(prepared.key, prepared.strategy)
-		}
-		prepared.body = nil
-		prepared.request.Body = nil
-		read := func() ([]byte, bool, error) { return lease.read(ctx) }
-		startedAt := time.Now()
-		siteID := prepared.key.site
-		if siteID == "" {
-			siteID = "workbuddy"
-		}
-		factor := s.lookupModelCreditFactor(siteID, req.Model)
-		if !streaming {
-			payload, parseErr := prepared.consume(read, nil)
-			closeErr := cleanup()
-			finish()
-			status := "success"
-			var errText string
-			if parseErr != nil || closeErr != nil {
-				status = "error"
-				errText = errors.Join(parseErr, closeErr).Error()
-			}
-			tokUsage, _ := extractTokenUsageFromPayload(payload)
-			estCredits := 0.0
-			if status == "success" {
-				estCredits = factor
-			}
-			s.usage.record(UsageEvent{
-				AuthIndex:        req.AuthID,
-				Site:             siteID,
-				Model:            req.Model,
-				Streaming:        false,
-				Status:           status,
-				DurationMs:       time.Since(startedAt).Milliseconds(),
-				Usage:            tokUsage,
-				CreditFactor:     factor,
-				EstimatedCredits: estCredits,
-				Error:            errText,
-			})
-			if parseErr != nil || closeErr != nil {
-				return nil, errors.Join(parseErr, closeErr)
-			}
-			return ExecutorResponse{Payload: payload, Headers: map[string][]string{"Content-Type": {"application/json"}}}, nil
-		}
-		downstreamID := req.StreamID
-		go func() {
-			defer finish()
-			var streamUsage TokenUsage
-			_, streamErr := prepared.consume(read, func(payload []byte) error {
-				if ctx.Err() != nil {
-					return failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408)
-				}
-				if u, ok := extractTokenUsageFromPayload(payload); ok {
-					streamUsage = mergeTokenUsage(streamUsage, u)
-				}
-				return hostRPC(call, "host.stream.emit", struct {
-					StreamID string `json:"stream_id"`
-					Payload  []byte `json:"payload"`
-				}{downstreamID, payload}, nil)
-			})
-			status := "success"
-			var errText string
-			estCredits := factor
-			if streamErr != nil {
-				status = "error"
-				errText = streamErr.Error()
-				estCredits = 0
-			}
-			s.usage.record(UsageEvent{
-				AuthIndex:        req.AuthID,
-				Site:             siteID,
-				Model:            req.Model,
-				Streaming:        true,
-				Status:           status,
-				DurationMs:       time.Since(startedAt).Milliseconds(),
-				Usage:            streamUsage,
-				CreditFactor:     factor,
-				EstimatedCredits: estCredits,
-				Error:            errText,
-			})
-			if closeErr := lease.closeDownstream(streamErr); closeErr != nil {
-				lease.reportCleanup("downstream", closeErr)
-			}
-			if closeErr := cleanup(); closeErr != nil {
-				lease.reportCleanup("upstream", closeErr)
-			}
-		}()
-		return executorStreamResponse{Headers: map[string][]string{"Content-Type": {"text/event-stream"}}}, nil
+	if err := s.risk.check(req.AuthID); err != nil {
+		finish()
+		return nil, err
 	}
-	finish()
-	return nil, failure("recovery_limit_exceeded", "WorkBuddy request exhausted its bounded recovery attempts", 502)
+	release, err := s.admission.admitChat(s.Config(), req.AuthID, time.Now())
+	if err != nil {
+		finish()
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		release()
+		finish()
+		return nil, failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408)
+	}
+	// A submitted chat is never rewritten or replayed after any response.
+	var opened struct {
+		StatusCode int                 `json:"status_code"`
+		Headers    map[string][]string `json:"headers"`
+		StreamID   string              `json:"stream_id"`
+	}
+	if err := hostRPC(call, "host.http.do_stream", prepared.request, &opened); err != nil {
+		release()
+		finish()
+		return nil, err
+	}
+	if opened.StreamID == "" {
+		release()
+		finish()
+		return nil, failure("host_callback_failed", "host returned no upstream stream ID", 502)
+	}
+	lease := &chatLease{call: call, upstream: opened.StreamID, callbackID: req.HostCallbackID}
+	if streaming {
+		lease.downstream = req.StreamID
+	}
+	cancelled := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelled)
+		cancelErr := failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408)
+		if err := lease.closeUpstream(); err != nil {
+			lease.reportCleanup("upstream", err)
+		}
+		if err := lease.closeDownstream(cancelErr); err != nil {
+			lease.reportCleanup("downstream", err)
+		}
+	})
+	cleanup := func() error {
+		upErr := lease.closeUpstream()
+		if !stopCancel() {
+			<-cancelled
+		}
+		return upErr
+	}
+	if opened.StatusCode < 200 || opened.StatusCode >= 300 {
+		// Error contents stay bounded and private, including the first 401.
+		var body []byte
+		var readErr error
+		complete := false
+		const maxErrorReads = 128
+		for reads := 0; reads < maxErrorReads; reads++ {
+			chunk, done, err := lease.read(ctx)
+			if err != nil {
+				readErr = err
+				break
+			}
+			if len(chunk) > chatErrorLimit-len(body) {
+				break
+			}
+			body = append(body, chunk...)
+			if done {
+				complete = true
+				break
+			}
+		}
+		if !complete {
+			body = nil
+		}
+		fault := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
+		if fault.Code == "account_restricted" {
+			if _, recordErr := s.risk.restrict(req.AuthID, time.Now()); recordErr != nil {
+				fault = riskUnavailable()
+			}
+		}
+		closeErr := cleanup()
+		if closeErr != nil {
+			lease.reportCleanup("upstream", closeErr)
+		}
+		release()
+		finish()
+		return nil, errors.Join(fault, readErr, closeErr)
+	}
+	if ctx.Err() != nil {
+		closeErr := cleanup()
+		release()
+		finish()
+		return nil, errors.Join(failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408), closeErr)
+	}
+
+	prepared.request.Body = nil
+	read := func() ([]byte, bool, error) { return lease.read(ctx) }
+	startedAt := time.Now()
+	siteID := prepared.siteID
+	factor := s.lookupModelCreditFactor(siteID, req.Model)
+	if !streaming {
+		payload, parseErr := prepared.consume(read, nil)
+		closeErr := cleanup()
+		release()
+		finish()
+		status := "success"
+		var errText string
+		if parseErr != nil || closeErr != nil {
+			status = "error"
+			errText = errors.Join(parseErr, closeErr).Error()
+		}
+		tokUsage, _ := extractTokenUsageFromPayload(payload)
+		estCredits := 0.0
+		if status == "success" {
+			estCredits = factor
+		}
+		s.usage.record(UsageEvent{
+			AuthIndex:        req.AuthID,
+			Site:             siteID,
+			Model:            req.Model,
+			Streaming:        false,
+			Status:           status,
+			DurationMs:       time.Since(startedAt).Milliseconds(),
+			Usage:            tokUsage,
+			CreditFactor:     factor,
+			EstimatedCredits: estCredits,
+			Error:            errText,
+		})
+		if parseErr != nil || closeErr != nil {
+			return nil, errors.Join(parseErr, closeErr)
+		}
+		return ExecutorResponse{Payload: payload, Headers: map[string][]string{"Content-Type": {"application/json"}}}, nil
+	}
+	downstreamID := req.StreamID
+	go func() {
+		defer release()
+		defer finish()
+		var streamUsage TokenUsage
+		_, streamErr := prepared.consume(read, func(payload []byte) error {
+			if ctx.Err() != nil {
+				return failure("request_cancelled", "WorkBuddy request was cancelled or expired", 408)
+			}
+			if u, ok := extractTokenUsageFromPayload(payload); ok {
+				streamUsage = mergeTokenUsage(streamUsage, u)
+			}
+			return hostRPC(call, "host.stream.emit", struct {
+				StreamID string `json:"stream_id"`
+				Payload  []byte `json:"payload"`
+			}{downstreamID, payload}, nil)
+		})
+		if closeErr := lease.closeDownstream(streamErr); closeErr != nil {
+			streamErr = errors.Join(streamErr, closeErr)
+			lease.reportCleanup("downstream", closeErr)
+		}
+		if closeErr := cleanup(); closeErr != nil {
+			streamErr = errors.Join(streamErr, closeErr)
+			lease.reportCleanup("upstream", closeErr)
+		}
+		status := "success"
+		var errText string
+		estCredits := factor
+		if streamErr != nil {
+			status = "error"
+			errText = streamErr.Error()
+			estCredits = 0
+		}
+		s.usage.record(UsageEvent{
+			AuthIndex:        req.AuthID,
+			Site:             siteID,
+			Model:            req.Model,
+			Streaming:        true,
+			Status:           status,
+			DurationMs:       time.Since(startedAt).Milliseconds(),
+			Usage:            streamUsage,
+			CreditFactor:     factor,
+			EstimatedCredits: estCredits,
+			Error:            errText,
+		})
+	}()
+	return executorStreamResponse{Headers: map[string][]string{"Content-Type": {"text/event-stream"}}}, nil
 }

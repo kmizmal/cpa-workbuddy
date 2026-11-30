@@ -37,10 +37,7 @@ type preparedChat struct {
 	model       string
 	toolNames   map[string]string
 	messages    bool
-	body        map[string]json.RawMessage
-	key         chatStrategyKey
-	strategy    chatStrategy
-	tried       chatStrategy
+	siteID      string
 	translation *chatTranslation
 }
 
@@ -95,6 +92,7 @@ func (s *Service) prepareChat(req executorRequest) (preparedChat, error) {
 	if native {
 		prepared, err := prepareMessages(req, stored, chosen, model, headers, body)
 		prepared.translation = translation
+		prepared.siteID = chosen.id
 		return prepared, err
 	}
 	for _, field := range []string{"thinking", "generate", "image", "image_generation", "audio"} {
@@ -174,14 +172,10 @@ func (s *Service) prepareChat(req executorRequest) (preparedChat, error) {
 	}
 	prepared := preparedChat{
 		request: hostRequest{Method: http.MethodPost, URL: chosen.endpoint + "/v2/chat/completions", Headers: headers, HostCallbackID: req.HostCallbackID},
-		model:   req.Model, toolNames: toolNames, body: body,
-		key:         chatStrategyKey{site: chosen.id, account: req.AuthID, model: req.Model, system: chatSystemKey(body)},
+		model:   req.Model, toolNames: toolNames, siteID: chosen.id,
 		translation: translation,
 	}
-	if err := prepared.applyStrategy(s.compatibility.strategy(prepared.key)); err != nil {
-		return preparedChat{}, err
-	}
-	if err := prepared.encodeBody(); err != nil {
+	if err := prepared.encodeBody(body); err != nil {
 		return preparedChat{}, err
 	}
 	return prepared, nil

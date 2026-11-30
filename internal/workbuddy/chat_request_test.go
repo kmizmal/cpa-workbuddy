@@ -234,6 +234,7 @@ func TestChatRequestRejectsUnsupportedAndInvalidInputBeforeHTTP(t *testing.T) {
 func TestChatRequestConversationIDsFollowTurnsSessionsAndAccounts(t *testing.T) {
 	s := workbuddy.New()
 	defer s.Close()
+	relaxChatAdmission(t, s)
 	personal := parsedIdentity(t, "workbuddy", "")
 	enterprise := parsedIdentity(t, "workbuddy", "team")
 	international := parsedIdentity(t, "workbuddy-ai", "")

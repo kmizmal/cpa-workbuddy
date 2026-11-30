@@ -2,8 +2,6 @@ package workbuddy
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"regexp"
 	"slices"
@@ -14,8 +12,6 @@ import (
 // 1016-1109, 1531-1588 and 3761-3859. Unknown JSON fields stay RawMessage.
 const compatibilityDefaultSystem = "You are a helpful assistant."
 const compatibilityDepth = 64
-
-var compatibilityOpener = regexp.MustCompile(`(?i)(\bYou are (?:an?|the)\s[^\n.,]{0,60}?\b(?:agent|assistant))\s+(powered by|running on|running in|built on|based on)\b`)
 
 var compatibilityFlagged = []struct {
 	pattern *regexp.Regexp
@@ -150,34 +146,6 @@ func compatibilityText(raw json.RawMessage, rewrite func(string) string, textOnl
 		return nil, false, compatibilityError("cannot encode compatibility content blocks")
 	}
 	return encoded, true, nil
-}
-
-func commaChatBody(body map[string]json.RawMessage) (changed bool, systemChanged bool, err error) {
-	messages, err := compatibilityMessages(body)
-	if err != nil {
-		return false, false, err
-	}
-	for _, message := range messages {
-		role := compatibilityString(message["role"])
-		if role != "system" && role != "assistant" {
-			continue
-		}
-		next, mine, err := compatibilityText(message["content"], func(text string) string {
-			return compatibilityOpener.ReplaceAllString(text, "$1, $2")
-		}, false, false)
-		if err != nil {
-			return false, false, err
-		}
-		if mine {
-			message["content"] = next
-			changed = true
-			systemChanged = systemChanged || role == "system"
-		}
-	}
-	if changed {
-		err = compatibilitySet(body, "messages", messages)
-	}
-	return changed, systemChanged, err
 }
 
 func compatibilityUnflag(text string) string {
@@ -391,181 +359,6 @@ func compatibilityDescriptions(raw json.RawMessage, depth int) (json.RawMessage,
 		return nil, false, compatibilityError("cannot encode compatibility tools")
 	}
 	return encoded, true, nil
-}
-
-func replyChatAfterTools(body map[string]json.RawMessage) (bool, error) {
-	messages, err := compatibilityMessages(body)
-	if err != nil {
-		return false, err
-	}
-	i := len(messages) - 1
-	for i >= 0 && compatibilityString(messages[i]["role"]) == "user" {
-		i--
-	}
-	if i < 0 || i == len(messages)-1 || compatibilityString(messages[i]["role"]) != "tool" {
-		return false, nil
-	}
-	messages = append(messages, nil)
-	copy(messages[i+2:], messages[i+1:])
-	messages[i+1] = map[string]json.RawMessage{"role": json.RawMessage(`"assistant"`), "content": json.RawMessage(`""`)}
-	return true, compatibilitySet(body, "messages", messages)
-}
-
-func compatibilityContentText(raw json.RawMessage) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return compatibilityString(raw)
-	}
-	var parts []map[string]json.RawMessage
-	if json.Unmarshal(raw, &parts) != nil {
-		return ""
-	}
-	var texts []string
-	for _, part := range parts {
-		if text := compatibilityString(part["text"]); text != "" {
-			texts = append(texts, text)
-		}
-	}
-	return strings.Join(texts, "\n")
-}
-
-// A default-only prompt needs no remembered policy. Canonical RawMessage
-// decoding includes blocks and metadata in the hash without retaining prompts.
-func chatSystemKey(body map[string]json.RawMessage) string {
-	messages, err := compatibilityMessages(body)
-	if err != nil {
-		return ""
-	}
-	var systems []map[string]json.RawMessage
-	for _, message := range messages {
-		if compatibilityString(message["role"]) == "system" {
-			systems = append(systems, message)
-		}
-	}
-	if len(systems) == 0 || len(systems) == 1 && len(systems[0]) == 2 && strings.TrimSpace(compatibilityString(systems[0]["content"])) == compatibilityDefaultSystem {
-		return ""
-	}
-	raw, err := json.Marshal(systems)
-	if err != nil {
-		return ""
-	}
-	// Decoder.UseNumber preserves numeric extension fields while canonicalizing
-	// nested object key order, so insignificant JSON whitespace cannot split keys.
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var canonical any
-	if decoder.Decode(&canonical) != nil {
-		return ""
-	}
-	raw, err = json.Marshal(canonical)
-	if err != nil {
-		return ""
-	}
-	digest := sha256.Sum256(raw)
-	return hex.EncodeToString(digest[:])
-}
-
-func moveChatSystem(body map[string]json.RawMessage) (bool, error) {
-	messages, err := compatibilityMessages(body)
-	if err != nil {
-		return false, err
-	}
-	lead := 0
-	var texts []string
-	preserve := false
-	for lead < len(messages) && compatibilityString(messages[lead]["role"]) == "system" {
-		message := messages[lead]
-		texts = append(texts, compatibilityContentText(message["content"]))
-		content := bytes.TrimSpace(message["content"])
-		preserve = preserve || len(message) != 2 || len(content) == 0 || content[0] != '"'
-		lead++
-	}
-	said := strings.TrimSpace(strings.Join(texts, "\n\n"))
-	moved := said != "" && said != compatibilityDefaultSystem
-	rest := messages[lead:]
-	later := false
-	for _, message := range rest {
-		if compatibilityString(message["role"]) == "system" {
-			message["role"] = json.RawMessage(`"user"`)
-			later = true
-		}
-	}
-	if !moved && !later {
-		return false, nil
-	}
-	if preserve {
-		// Flattening leading blocks loses cache_control and future fields. Keep
-		// each message and block, adding instructions as separate text blocks.
-		prefix := make([]map[string]json.RawMessage, 0, lead+len(rest))
-		for _, message := range messages[:lead] {
-			content := bytes.TrimSpace(message["content"])
-			parts := []json.RawMessage{json.RawMessage(`{"type":"text","text":"<instructions>\n"}`)}
-			if len(content) > 0 && content[0] == '[' {
-				var own []json.RawMessage
-				if json.Unmarshal(content, &own) != nil {
-					return false, compatibilityError("invalid system content blocks")
-				}
-				parts = append(parts, own...)
-			} else if len(content) > 0 && content[0] == '"' {
-				part := map[string]json.RawMessage{"type": json.RawMessage(`"text"`), "text": message["content"]}
-				encoded, err := json.Marshal(part)
-				if err != nil {
-					return false, compatibilityError("cannot encode system instructions")
-				}
-				parts = append(parts, encoded)
-			} else {
-				return false, compatibilityError("system instructions must contain text or content blocks")
-			}
-			parts = append(parts, json.RawMessage(`{"type":"text","text":"\n</instructions>"}`))
-			message["role"] = json.RawMessage(`"user"`)
-			if err := compatibilitySet(message, "content", parts); err != nil {
-				return false, err
-			}
-			prefix = append(prefix, message)
-		}
-		rest = append(prefix, rest...)
-	} else if moved {
-		text := "<instructions>\n" + said + "\n</instructions>"
-		u := -1
-		for i, message := range rest {
-			if compatibilityString(message["role"]) == "user" {
-				u = i
-				break
-			}
-		}
-		if u < 0 {
-			message := map[string]json.RawMessage{"role": json.RawMessage(`"user"`)}
-			if err := compatibilitySet(message, "content", text); err != nil {
-				return false, err
-			}
-			rest = append([]map[string]json.RawMessage{message}, rest...)
-		} else {
-			content := bytes.TrimSpace(rest[u]["content"])
-			if len(content) > 0 && content[0] == '[' {
-				var parts []json.RawMessage
-				if json.Unmarshal(content, &parts) != nil {
-					return false, compatibilityError("invalid user content blocks")
-				}
-				part := map[string]string{"type": "text", "text": text}
-				encoded, err := json.Marshal(part)
-				if err != nil {
-					return false, compatibilityError("cannot encode system instructions")
-				}
-				if err := compatibilitySet(rest[u], "content", append([]json.RawMessage{encoded}, parts...)); err != nil {
-					return false, err
-				}
-			} else {
-				if len(content) > 0 && content[0] == '"' {
-					text += "\n\n" + compatibilityString(content)
-				}
-				if err := compatibilitySet(rest[u], "content", text); err != nil {
-					return false, err
-				}
-			}
-		}
-	}
-	all := append([]map[string]json.RawMessage{{"role": json.RawMessage(`"system"`), "content": json.RawMessage(`"` + compatibilityDefaultSystem + `"`)}}, rest...)
-	return true, compatibilitySet(body, "messages", all)
 }
 
 func addChatGrowth(body map[string]json.RawMessage, conversationID, modelName string) error {

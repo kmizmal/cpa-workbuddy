@@ -27,6 +27,19 @@ type PluginConfig struct {
 	IntlModelPrefix    bool   `json:"intl_model_prefix" yaml:"intl_model_prefix"`
 	AutoCheckinEnabled bool   `json:"auto_checkin_enabled" yaml:"auto_checkin_enabled"`
 	AutoCheckinTime    string `json:"auto_checkin_time" yaml:"auto_checkin_time"`
+
+	ChatGlobalConcurrency  int `json:"chat_global_concurrency" yaml:"chat_global_concurrency"`
+	ChatAuthConcurrency    int `json:"chat_auth_concurrency" yaml:"chat_auth_concurrency"`
+	ChatSessionConcurrency int `json:"chat_session_concurrency" yaml:"chat_session_concurrency"`
+	ChatGlobalPerHour      int `json:"chat_global_per_hour" yaml:"chat_global_per_hour"`
+	ChatAuthPerHour        int `json:"chat_auth_per_hour" yaml:"chat_auth_per_hour"`
+	ChatSessionPerHour     int `json:"chat_session_per_hour" yaml:"chat_session_per_hour"`
+	ChatGlobalPerMinute    int `json:"chat_global_per_minute" yaml:"chat_global_per_minute"`
+	ChatAuthPerMinute      int `json:"chat_auth_per_minute" yaml:"chat_auth_per_minute"`
+	LoginStartPerMinute    int `json:"login_start_per_minute" yaml:"login_start_per_minute"`
+	LoginPollPerMinute     int `json:"login_poll_per_minute" yaml:"login_poll_per_minute"`
+	LoginPollMinIntervalMS int `json:"login_poll_min_interval_ms" yaml:"login_poll_min_interval_ms"`
+	AdmissionMaxKeys       int `json:"admission_max_keys" yaml:"admission_max_keys"`
 }
 
 // ConfigField describes a plugin configuration field exposed in plugin.register metadata.
@@ -41,10 +54,22 @@ type ConfigField struct {
 // DefaultPluginConfig returns the default WorkBuddy plugin configuration.
 func DefaultPluginConfig() PluginConfig {
 	return PluginConfig{
-		CNModelPrefix:      true,
-		IntlModelPrefix:    true,
-		AutoCheckinEnabled: true,
-		AutoCheckinTime:    DefaultAutoCheckinTime,
+		CNModelPrefix:          true,
+		IntlModelPrefix:        true,
+		AutoCheckinEnabled:     true,
+		AutoCheckinTime:        DefaultAutoCheckinTime,
+		ChatGlobalConcurrency:  8,
+		ChatAuthConcurrency:    2,
+		ChatSessionConcurrency: 1,
+		ChatGlobalPerHour:      240,
+		ChatAuthPerHour:        60,
+		ChatSessionPerHour:     12,
+		ChatGlobalPerMinute:    32,
+		ChatAuthPerMinute:      8,
+		LoginStartPerMinute:    12,
+		LoginPollPerMinute:     120,
+		LoginPollMinIntervalMS: 2000,
+		AdmissionMaxKeys:       4096,
 	}
 }
 
@@ -78,6 +103,24 @@ func ConfigFields() []ConfigField {
 	}
 }
 
+// AllConfigFields includes the admission controls exposed by the plugin panel.
+// They are deliberately absent from the host-facing Metadata.ConfigFields so
+// the registration contract stays unchanged for older CPA builds.
+func AllConfigFields() []ConfigField {
+	fields := ConfigFields()
+	return append(fields,
+		ConfigField{Name: "chat_global_concurrency", Type: "number", Default: 8, Description: "Maximum concurrent chats per plugin instance"},
+		ConfigField{Name: "chat_auth_concurrency", Type: "number", Default: 2, Description: "Maximum concurrent chats per account"},
+		ConfigField{Name: "chat_global_per_hour", Type: "number", Default: 240, Description: "Hourly chat admission budget per instance"},
+		ConfigField{Name: "chat_auth_per_hour", Type: "number", Default: 60, Description: "Hourly chat admission budget per account"},
+		ConfigField{Name: "chat_global_per_minute", Type: "number", Default: 32, Description: "Per-minute chat admission budget per instance"},
+		ConfigField{Name: "chat_auth_per_minute", Type: "number", Default: 8, Description: "Per-minute chat admission budget per account"},
+		ConfigField{Name: "login_start_per_minute", Type: "number", Default: 12, Description: "Browser login starts per minute per instance"},
+		ConfigField{Name: "login_poll_per_minute", Type: "number", Default: 120, Description: "Browser login polls per minute per instance"},
+		ConfigField{Name: "login_poll_min_interval_ms", Type: "number", Default: 2000, Description: "Minimum interval between polls of one login session"},
+	)
+}
+
 // ParseConfigYAML parses plugin YAML configuration onto DefaultPluginConfig.
 func ParseConfigYAML(raw []byte) (PluginConfig, error) {
 	cfg := DefaultPluginConfig()
@@ -101,6 +144,34 @@ func normalizeConfig(cfg PluginConfig) (PluginConfig, error) {
 		return PluginConfig{}, err
 	}
 	cfg.AutoCheckinTime = fmt.Sprintf("%02d:%02d", hour, minute)
+	for _, field := range []struct {
+		name     string
+		value    int
+		min, max int
+	}{
+		{"chat_global_concurrency", cfg.ChatGlobalConcurrency, 1, 64},
+		{"chat_auth_concurrency", cfg.ChatAuthConcurrency, 1, 8},
+		{"chat_session_concurrency", cfg.ChatSessionConcurrency, 1, 2},
+		{"chat_global_per_hour", cfg.ChatGlobalPerHour, 1, 3600},
+		{"chat_auth_per_hour", cfg.ChatAuthPerHour, 1, 600},
+		{"chat_session_per_hour", cfg.ChatSessionPerHour, 1, 120},
+		{"chat_global_per_minute", cfg.ChatGlobalPerMinute, 1, 120},
+		{"chat_auth_per_minute", cfg.ChatAuthPerMinute, 1, 32},
+		{"login_start_per_minute", cfg.LoginStartPerMinute, 1, 60},
+		{"login_poll_per_minute", cfg.LoginPollPerMinute, 1, 600},
+		{"login_poll_min_interval_ms", cfg.LoginPollMinIntervalMS, 1000, 10000},
+		{"admission_max_keys", cfg.AdmissionMaxKeys, 256, 65536},
+	} {
+		if field.value < field.min || field.value > field.max {
+			return PluginConfig{}, failure("invalid_config", fmt.Sprintf("%s must be between %d and %d", field.name, field.min, field.max), 400)
+		}
+	}
+	if cfg.ChatSessionConcurrency > cfg.ChatAuthConcurrency || cfg.ChatAuthConcurrency > cfg.ChatGlobalConcurrency {
+		return PluginConfig{}, failure("invalid_config", "chat concurrency must satisfy session <= account <= instance", 400)
+	}
+	if cfg.ChatSessionPerHour > cfg.ChatAuthPerHour || cfg.ChatAuthPerHour > cfg.ChatGlobalPerHour {
+		return PluginConfig{}, failure("invalid_config", "chat hourly budget must satisfy session <= account <= instance", 400)
+	}
 	return cfg, nil
 }
 

@@ -114,12 +114,11 @@ func TestStandaloneJSONConfigPersistence(t *testing.T) {
 	s1 := workbuddy.New()
 	defer s1.Close()
 
-	want := workbuddy.PluginConfig{
-		CNModelPrefix:      false,
-		IntlModelPrefix:    true,
-		AutoCheckinEnabled: false,
-		AutoCheckinTime:    "07:45",
-	}
+	want := workbuddy.DefaultPluginConfig()
+	want.CNModelPrefix = false
+	want.IntlModelPrefix = true
+	want.AutoCheckinEnabled = false
+	want.AutoCheckinTime = "07:45"
 	if err := s1.UpdateConfig(want); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
 	}

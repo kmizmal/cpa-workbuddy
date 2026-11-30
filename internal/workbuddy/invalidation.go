@@ -2,11 +2,29 @@ package workbuddy
 
 import (
 	"encoding/json"
-	"regexp"
 	"strings"
 )
 
-var invalidTokenChallenge = regexp.MustCompile(`(?i)(?:^|[ ,])error\s*=\s*"invalid_token"(?:\s*,|\s*$)`)
+// bearerChallengeError reads only the `error` parameter of a Bearer challenge
+// and ignores parameter-looking text inside quoted descriptions.
+func bearerChallengeError(value string) string {
+	value = strings.TrimSpace(value)
+	scheme, rest, found := strings.Cut(value, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	for _, part := range strings.Split(rest, ",") {
+		key, raw, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "error") {
+			continue
+		}
+		raw = strings.Trim(strings.TrimSpace(raw), `"`)
+		if strings.EqualFold(raw, "invalid_token") {
+			return "invalid_token"
+		}
+	}
+	return ""
+}
 
 func authenticationReason(status int, headers map[string][]string, body []byte) string {
 	if status < 400 || status >= 500 {
@@ -18,8 +36,7 @@ func authenticationReason(status int, headers map[string][]string, body []byte) 
 				continue
 			}
 			for _, value := range values {
-				scheme, _, found := strings.Cut(strings.TrimSpace(value), " ")
-				if found && strings.EqualFold(scheme, "Bearer") && invalidTokenChallenge.MatchString(value) {
+				if bearerChallengeError(value) == "invalid_token" {
 					return "invalid_token"
 				}
 			}

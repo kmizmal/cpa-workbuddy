@@ -5,11 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"reflect"
-	"strings"
 	"testing"
-	"time"
 
 	"cpa-workbuddy/internal/workbuddy"
 )
@@ -160,65 +157,5 @@ func TestMessagesRequestEffortAndNestedImageEligibility(t *testing.T) {
 		if !errors.As(err, &detail) || detail.Code != "unsupported_feature" {
 			t.Fatalf("effort %s error=%v", extra, err)
 		}
-	}
-}
-
-func TestMessagesSignatureCorrectionHandsAuthenticationToManager(t *testing.T) {
-	for _, statuses := range [][]int{{400, 401}, {401}, {400, 400}, {400, 200}} {
-		t.Run(fmt.Sprint(statuses), func(t *testing.T) {
-			s := workbuddy.New()
-			defer s.Close()
-			auth := refreshIdentity(t, "workbuddy", "", time.Hour)
-			h := newRotationHost(t, auth)
-			var opens []httpRequest
-			var active int
-			closes := 0
-			call := func(method string, raw []byte) ([]byte, error) {
-				switch method {
-				case "host.http.do_stream":
-					var request httpRequest
-					if err := json.Unmarshal(raw, &request); err != nil {
-						return nil, err
-					}
-					opens = append(opens, request)
-					active = len(opens) - 1
-					if active >= len(statuses) {
-						return nil, errors.New("retry exceeded script")
-					}
-					headers := map[string][]string{}
-					if statuses[active] == 401 {
-						headers["WWW-Authenticate"] = []string{`Bearer error="invalid_token"`}
-					}
-					return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"status_code": statuses[active], "headers": headers, "stream_id": fmt.Sprintf("native-recovery-%d", active)}})
-				case "host.http.stream_read":
-					payload := []byte(messagesRequestEvents)
-					if statuses[active] == 400 {
-						payload = []byte(`{"error":{"code":"400001","internal_code":"11159"}}`)
-					}
-					if statuses[active] == 401 {
-						payload = []byte(`{"error":{"code":"invalid_token"}}`)
-					}
-					return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"payload": payload, "done": true}})
-				case "host.http.stream_close":
-					closes++
-					return []byte(`{"ok":true,"result":{}}`), nil
-				default:
-					return h.call(method, raw)
-				}
-			}
-			payload := []byte(`{"max_tokens":64,"messages":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"thinking","thinking":"old","signature":"CAQSforeign"},{"type":"text","text":"answer"}]},{"role":"user","content":"continue"}]}`)
-			_, err := invoke(s, context.Background(), "executor.execute", messagesRequestInput(auth, payload), call)
-			if (statuses[len(statuses)-1] == 200) != (err == nil) || len(opens) != len(statuses) || len(h.refreshes) != 0 || h.saves != 0 || closes != len(statuses) {
-				t.Fatalf("signature correction error=%v attempts=%d refresh=%d closes=%d", err, len(opens), len(h.refreshes), closes)
-			}
-			for _, request := range opens {
-				if request.URL != "https://copilot.tencent.com/v1/messages" || request.Headers["X-Conversation-Request-ID"][0] != opens[0].Headers["X-Conversation-Request-ID"][0] {
-					t.Fatal("combined retries changed route or user round")
-				}
-			}
-			if len(opens) == 2 && (strings.Contains(string(opens[1].Body), "CAQSforeign") || opens[1].Headers["Authorization"][0] != "Bearer access-start") {
-				t.Fatal("signature correction changed credentials or retained rejected history")
-			}
-		})
 	}
 }

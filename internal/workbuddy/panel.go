@@ -250,12 +250,12 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 	case method == http.MethodGet && path == base+"/settings":
 		return jsonManagementResult(http.StatusOK, map[string]any{
 			"config":    s.Config(),
-			"fields":    ConfigFields(),
+			"fields":    AllConfigFields(),
 			"scheduler": s.SchedulerSnapshot(),
 		})
 
 	case method == http.MethodPut && path == base+"/settings":
-		var nextCfg PluginConfig
+		nextCfg := s.Config()
 		if err := decode(body, &nextCfg); err != nil {
 			return ManagementResult{}, err
 		}
@@ -379,7 +379,7 @@ func (s *Service) buildDashboard(ctx context.Context, callbackID string, call fu
 	return DashboardResponse{
 		Version:               pluginVersion,
 		Config:                cfg,
-		Fields:                ConfigFields(),
+		Fields:                AllConfigFields(),
 		Scheduler:             s.SchedulerSnapshot(),
 		PrefixConflictWarning: !cfg.CNModelPrefix && !cfg.IntlModelPrefix,
 		Accounts:              accounts,
@@ -459,6 +459,9 @@ func (s *Service) fetchAccountModels(ctx context.Context, callbackID string, cal
 		headers, hErr := r.Auth.RequestHeaders()
 		if hErr != nil {
 			return nil, hErr
+		}
+		if err := s.risk.check(r.Auth.ID); err != nil {
+			return nil, err
 		}
 		var cfg json.RawMessage
 		if reqErr := request(ctx, r.Site, callbackID, call, http.MethodGet, "/v3/config", headers, nil, &cfg); reqErr != nil {

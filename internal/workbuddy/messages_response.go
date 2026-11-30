@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
-	"unicode/utf8"
 )
 
 type messagesBlock struct {
@@ -75,8 +74,8 @@ func consumeMessagesStream(read func() ([]byte, bool, error), model string, emit
 			}
 			return false, nil
 		}
-		var chunk map[string]json.RawMessage
-		if !utf8.Valid(event.data) || json.Unmarshal(event.data, &chunk) != nil || chunk == nil {
+		chunk, duplicate := decodeChatObject(event.data)
+		if chunk == nil || duplicate {
 			return false, malformed()
 		}
 		if stopped {

@@ -5,65 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 
 	"cpa-workbuddy/internal/workbuddy"
 )
-
-// compatibilityRequests exercises correction through the public executor and
-// real host stream envelopes. reject chooses an upstream application code.
-func compatibilityRequests(t *testing.T, s *workbuddy.Service, req map[string]any, reject func(map[string]json.RawMessage) int) []httpRequest {
-	t.Helper()
-	var sent []httpRequest
-	var rejection []byte
-	read := false
-	_, err := invoke(s, context.Background(), "executor.execute", req, func(method string, raw []byte) ([]byte, error) {
-		switch method {
-		case "host.http.do_stream":
-			var request httpRequest
-			if err := json.Unmarshal(raw, &request); err != nil {
-				return nil, err
-			}
-			sent = append(sent, request)
-			read = false
-			rejection = nil
-			code := reject(requestProtocolBody(t, request))
-			status := 200
-			if code != 0 {
-				status = 400
-				message := "Illegal API invocation from an unapproved channel"
-				if code == 11153 {
-					message = "the conversation must end with a user message"
-				}
-				var err error
-				rejection, err = json.Marshal(map[string]any{"code": code, "msg": message})
-				if err != nil {
-					return nil, err
-				}
-			}
-			return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"status_code": status, "stream_id": "compatibility-upstream"}})
-		case "host.http.stream_read":
-			if read {
-				return []byte(`{"ok":true,"result":{"done":true}}`), nil
-			}
-			read = true
-			payload := rejection
-			if payload == nil {
-				payload = []byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-			}
-			return json.Marshal(map[string]any{"ok": true, "result": map[string]any{"payload": payload, "done": true}})
-		case "host.http.stream_close", "host.log":
-			return []byte(`{"ok":true,"result":{}}`), nil
-		default:
-			return nil, errors.New("unexpected compatibility callback: " + method)
-		}
-	})
-	if err != nil {
-		t.Fatalf("compatibility execution: %v", err)
-	}
-	return sent
-}
 
 func compatibilityJSON(t *testing.T, got json.RawMessage, want string) {
 	t.Helper()
@@ -86,103 +31,6 @@ func compatibilityWireMessages(t *testing.T, body map[string]json.RawMessage) []
 		t.Fatal(err)
 	}
 	return messages
-}
-
-func TestChatCompatibilityCommaScopesRolesAndPreservesBlocks(t *testing.T) {
-	for _, tc := range []struct {
-		name, system, assistant, wantSystem, wantAssistant string
-	}{
-		{"system-string", `"You are an AI agent powered by Example Harness."`, `"You are the deployment assistant built on Bar."`, `"You are an AI agent, powered by Example Harness."`, `"You are the deployment assistant, built on Bar."`},
-		{"assistant-blocks", `[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}]`, `[{"type":"text","text":"You are an AI assistant running on Foo.","extension":{"seed":9007199254740993}}]`, `[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}]`, `[{"type":"text","text":"You are an AI assistant, running on Foo.","extension":{"seed":9007199254740993}}]`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := workbuddy.New()
-			defer s.Close()
-			auth := parsedIdentity(t, "workbuddy", "")
-			payload := []byte(`{"messages":[{"role":"system","content":` + tc.system + `},{"role":"user","content":[{"type":"text","text":"Quote: You are an assistant built on Rails.","extension":"kept"}]},{"role":"assistant","content":` + tc.assistant + `},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"DSH.md\"}"}}]},{"role":"tool","tool_call_id":"c1","content":"You are a coding agent powered by Example Harness."}]}`)
-			sent := compatibilityRequests(t, s, requestProtocolInput(auth, "wb/common", payload), func(body map[string]json.RawMessage) int {
-				messages := compatibilityWireMessages(t, body)
-				if strings.Contains(string(messages[0]["content"]), "agent powered by") || strings.Contains(string(messages[2]["content"]), "assistant built on") || strings.Contains(string(messages[2]["content"]), "assistant running on") {
-					return 11128
-				}
-				return 0
-			})
-			if len(sent) != 2 {
-				t.Fatalf("comma requests = %d, want 2", len(sent))
-			}
-			messages := compatibilityWireMessages(t, requestProtocolBody(t, sent[1]))
-			compatibilityJSON(t, messages[0]["content"], tc.wantSystem)
-			compatibilityJSON(t, messages[2]["content"], tc.wantAssistant)
-			compatibilityJSON(t, messages[1]["content"], `[{"type":"text","text":"Quote: You are an assistant built on Rails.","extension":"kept"}]`)
-			compatibilityJSON(t, messages[3]["tool_calls"], `[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"DSH.md\"}"}}]`)
-			compatibilityJSON(t, messages[4]["content"], `"You are a coding agent powered by Example Harness."`)
-			if string(messages[0]["role"]) != `"system"` {
-				t.Fatal("comma correction moved the system prompt")
-			}
-		})
-	}
-}
-
-func TestChatCompatibilityMovesSimpleSystemAsUpstream(t *testing.T) {
-	s := workbuddy.New()
-	defer s.Close()
-	auth := parsedIdentity(t, "workbuddy", "")
-	payload := []byte(`{"messages":[{"role":"system","content":"Example fingerprint"},{"role":"system","content":"Be brief."},{"role":"user","content":"Read calc.py.","name":"caller"},{"role":"assistant","content":"ok"},{"role":"system","content":"Reminder.","extension":{"keep":true}},{"role":"user","content":"next"}]}`)
-	sent := compatibilityRequests(t, s, requestProtocolInput(auth, "wb/common", payload), func(body map[string]json.RawMessage) int {
-		messages := compatibilityWireMessages(t, body)
-		if string(messages[0]["content"]) != `"You are a helpful assistant."` {
-			return 11128
-		}
-		return 0
-	})
-	if len(sent) != 2 {
-		t.Fatalf("system move requests = %d, want 2", len(sent))
-	}
-	body := requestProtocolBody(t, sent[1])
-	compatibilityJSON(t, body["messages"], `[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"<instructions>\nExample fingerprint\n\nBe brief.\n</instructions>\n\nRead calc.py.","name":"caller"},{"role":"assistant","content":"ok"},{"role":"user","content":"Reminder.","extension":{"keep":true}},{"role":"user","content":"next"}]`)
-}
-
-func TestChatCompatibilityMovesSystemBlocksWithoutLosingMetadata(t *testing.T) {
-	s := workbuddy.New()
-	defer s.Close()
-	auth := parsedIdentity(t, "workbuddy", "")
-	payload := []byte(`{"messages":[{"role":"system","name":"agent-policy","extension":{"seed":9007199254740993},"content":[{"type":"text","text":"Example fingerprint","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Be brief.","extension":"kept"}]},{"role":"user","content":[{"type":"text","text":"look","extension":"user-block"}]}]}`)
-	sent := compatibilityRequests(t, s, requestProtocolInput(auth, "wb/common", payload), func(body map[string]json.RawMessage) int {
-		messages := compatibilityWireMessages(t, body)
-		if string(messages[0]["content"]) != `"You are a helpful assistant."` {
-			return 11128
-		}
-		return 0
-	})
-	if len(sent) != 2 {
-		t.Fatalf("system block requests = %d, want 2", len(sent))
-	}
-	messages := compatibilityWireMessages(t, requestProtocolBody(t, sent[1]))
-	if len(messages) != 3 || string(messages[1]["role"]) != `"user"` || string(messages[1]["name"]) != `"agent-policy"` || string(messages[1]["extension"]) != `{"seed":9007199254740993}` {
-		t.Fatalf("system metadata was lost: %s", requestProtocolBody(t, sent[1])["messages"])
-	}
-	compatibilityJSON(t, messages[0]["content"], `"You are a helpful assistant."`)
-	compatibilityJSON(t, messages[1]["content"], `[{"type":"text","text":"<instructions>\n"},{"type":"text","text":"Example fingerprint","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Be brief.","extension":"kept"},{"type":"text","text":"\n</instructions>"}]`)
-	compatibilityJSON(t, messages[2]["content"], `[{"type":"text","text":"look","extension":"user-block"}]`)
-}
-
-func TestChatCompatibilityAfterToolsInsertsBeforeWholeUserSuffix(t *testing.T) {
-	s := workbuddy.New()
-	defer s.Close()
-	auth := parsedIdentity(t, "workbuddy-ai", "")
-	payload := []byte(`{"messages":[{"role":"user","content":"Read DSH.md"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"DSH output"},{"role":"user","content":"first reminder"},{"role":"user","content":[{"type":"text","text":"second reminder","extension":true}]}]}`)
-	sent := compatibilityRequests(t, s, requestProtocolInput(auth, "wb-ai/common", payload), func(body map[string]json.RawMessage) int {
-		messages := compatibilityWireMessages(t, body)
-		if len(messages) == 6 {
-			return 11153
-		}
-		return 0
-	})
-	if len(sent) != 2 {
-		t.Fatalf("aftertools requests = %d, want 2", len(sent))
-	}
-	body := requestProtocolBody(t, sent[1])
-	compatibilityJSON(t, body["messages"], `[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"Read DSH.md"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"DSH output"},{"role":"assistant","content":""},{"role":"user","content":"first reminder"},{"role":"user","content":[{"type":"text","text":"second reminder","extension":true}]}]`)
 }
 
 func TestChatHarnessAndFlaggedPreflightProtectsPathsAndToolResults(t *testing.T) {

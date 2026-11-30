@@ -94,6 +94,7 @@ func TestChatCapabilityImagesFollowAccountAndSite(t *testing.T) {
 func TestChatCapabilityDefaultAndExplicitEffort(t *testing.T) {
 	s := workbuddy.New()
 	defer s.Close()
+	relaxChatAdmission(t, s)
 	auth, _ := discoverChatCapabilities(t, "workbuddy", "", chatCapabilityConfig)
 	for _, tc := range []struct{ extra, want string }{
 		{``, `"high"`}, {`,"max_tokens":64`, ``}, {`,"max_tokens":1024`, ``}, {`,"max_tokens":1025`, `"high"`}, {`,"max_tokens":0`, `"high"`},

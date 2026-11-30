@@ -6,9 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"slices"
-	"strings"
 )
 
 func prepareMessages(req executorRequest, stored credential, chosen site, model string, headers map[string][]string, body map[string]json.RawMessage) (preparedChat, error) {
@@ -237,105 +235,4 @@ func validateMessagesImage(raw json.RawMessage) error {
 		}
 	}
 	return nil
-}
-
-func dropMessagesThinking(raw []byte, all bool) ([]byte, bool, error) {
-	var body map[string]json.RawMessage
-	var rows []map[string]json.RawMessage
-	invalid := func() error {
-		return failure("invalid_request", "cannot decode Messages signature recovery request", 400)
-	}
-	if json.Unmarshal(raw, &body) != nil || body == nil || json.Unmarshal(body["messages"], &rows) != nil {
-		return nil, false, invalid()
-	}
-	changed := false
-	for _, row := range rows {
-		var role string
-		if json.Unmarshal(row["role"], &role) != nil {
-			return nil, false, invalid()
-		}
-		content := bytes.TrimSpace(row["content"])
-		if role != "assistant" || len(content) == 0 || content[0] != '[' {
-			continue
-		}
-		var blocks []map[string]json.RawMessage
-		if json.Unmarshal(content, &blocks) != nil {
-			return nil, false, invalid()
-		}
-		kept := blocks[:0]
-		removed := false
-		for _, block := range blocks {
-			var kind string
-			if json.Unmarshal(block["type"], &kind) != nil {
-				return nil, false, invalid()
-			}
-			if discardMessagesThinking(kind, block, all) {
-				removed = true
-				continue
-			}
-			kept = append(kept, block)
-		}
-		if !removed {
-			continue
-		}
-		changed = true
-		if len(kept) == 0 {
-			row["content"] = json.RawMessage(`[{"type":"text","text":""}]`)
-			continue
-		}
-		encoded, err := json.Marshal(kept)
-		if err != nil {
-			return nil, false, invalid()
-		}
-		row["content"] = encoded
-	}
-	if !changed {
-		return raw, false, nil
-	}
-	encoded, err := json.Marshal(rows)
-	if err != nil {
-		return nil, false, invalid()
-	}
-	body["messages"] = encoded
-	encoded, err = json.Marshal(body)
-	if err != nil {
-		return nil, false, invalid()
-	}
-	return encoded, true, nil
-}
-
-var rejectedMessagesSignature = regexp.MustCompile("(?i)thinking_signature_invalid|invalid\\s+`?signature`?\\s+in\\s+`?thinking|block is bound to a different conversation")
-
-func messagesSignatureRejected(body []byte) bool {
-	if rejectedMessagesSignature.Match(body) {
-		return true
-	}
-	var value map[string]json.RawMessage
-	if json.Unmarshal(body, &value) != nil {
-		return false
-	}
-	return messagesSignatureCode(value, 0)
-}
-
-func messagesSignatureCode(value map[string]json.RawMessage, depth int) bool {
-	if depth > 8 {
-		return false
-	}
-	for _, field := range []string{"code", "internal_code"} {
-		var code json.Number
-		if json.Unmarshal(value[field], &code) == nil && code.String() == "11159" {
-			return true
-		}
-	}
-	for _, field := range []string{"error", "data"} {
-		var child map[string]json.RawMessage
-		if json.Unmarshal(value[field], &child) == nil && child != nil && messagesSignatureCode(child, depth+1) {
-			return true
-		}
-		var text string
-		if json.Unmarshal(value[field], &text) == nil && strings.HasPrefix(strings.TrimSpace(text), "11159:") {
-			return true
-		}
-	}
-	return false
 }
