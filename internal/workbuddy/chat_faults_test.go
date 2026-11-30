@@ -123,7 +123,7 @@ func TestExecutionErrorReadIsBoundedAndClosesUpstream(t *testing.T) {
 			return nil, errors.New("unexpected bounded error callback")
 		}
 	})
-	if err == nil || reads != 2 || closes != 1 || strings.Contains(err.Error(), "private") {
+	if err == nil || reads != 1 || closes != 1 || strings.Contains(err.Error(), "private") {
 		t.Fatalf("err=%v reads=%d closes=%d", err, reads, closes)
 	}
 }

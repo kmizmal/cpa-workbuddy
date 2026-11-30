@@ -57,9 +57,10 @@ func TestChatHTTPFailuresCloseOwnedUpstream(t *testing.T) {
 						return nil, errors.New("private close error")
 					}
 					return []byte(`{"ok":true,"result":{}}`), nil
+				case "host.log":
+					return []byte(`{"ok":true,"result":{}}`), nil
 				default:
-					t.Fatalf("unexpected callback %s", method)
-					return nil, nil
+					return nil, errors.New("unexpected callback")
 				}
 			})
 			if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "private") {

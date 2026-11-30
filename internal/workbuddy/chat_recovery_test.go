@@ -63,6 +63,8 @@ func TestChatRefusalTerminatesBothExecutionModes(t *testing.T) {
 					case "host.http.stream_close":
 						closes++
 						return []byte(`{"ok":true,"result":{}}`), nil
+					case "host.log":
+						return []byte(`{"ok":true,"result":{}}`), nil
 					default:
 						t.Errorf("unexpected callback %s", method)
 						return nil, errors.New("unexpected callback")

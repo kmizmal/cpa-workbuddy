@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-const chatErrorLimit = 64 << 10
+const chatErrorLimit = 8 << 10
 
 type upstreamFailure struct {
 	code, authReason      string

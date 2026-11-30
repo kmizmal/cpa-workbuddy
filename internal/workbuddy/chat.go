@@ -136,20 +136,25 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 	if err != nil {
 		return nil, err
 	}
+	eventStart := time.Now()
+	eventTrace := riskTraceID()
 	ctx, finish, err := s.begin(ctx, 1200*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.risk.check(req.AuthID); err != nil {
+		emitRiskEvent(call, req.HostCallbackID, riskEvent{Operation: "chat", Site: prepared.siteID, Model: prepared.model, Decision: riskErrorCode(err), DurationMs: time.Since(eventStart).Milliseconds(), TraceID: eventTrace})
 		finish()
 		return nil, err
 	}
 	if err := s.cooldown.wait(time.Now(), cooldownAccountKey(req.AuthID), cooldownModelKey(prepared.siteID, prepared.model), cooldownChatRouteKey); err != nil {
+		emitRiskEvent(call, req.HostCallbackID, riskEvent{Operation: "chat", Site: prepared.siteID, Model: prepared.model, Decision: riskErrorCode(err), DurationMs: time.Since(eventStart).Milliseconds(), TraceID: eventTrace})
 		finish()
 		return nil, err
 	}
 	release, err := s.admission.admitChat(s.Config(), req.AuthID, time.Now())
 	if err != nil {
+		emitRiskEvent(call, req.HostCallbackID, riskEvent{Operation: "chat", Site: prepared.siteID, Model: prepared.model, Decision: riskErrorCode(err), DurationMs: time.Since(eventStart).Milliseconds(), TraceID: eventTrace})
 		finish()
 		return nil, err
 	}
@@ -222,6 +227,20 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 		}
 		fault := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
 		s.holdChatCooldown(req.AuthID, prepared.siteID, prepared.model, fault, time.Now())
+		waitSeconds := int64(0)
+		if wait, ok := retryDelay(fault.RetryAfter, time.Now()); ok {
+			waitSeconds = int64((wait + time.Second - 1) / time.Second)
+		}
+		emitRiskEvent(call, req.HostCallbackID, riskEvent{
+			Operation:    "chat",
+			Site:         prepared.siteID,
+			Model:        prepared.model,
+			Decision:     fault.Code,
+			UpstreamCode: fault.UpstreamCode,
+			WaitSeconds:  waitSeconds,
+			DurationMs:   time.Since(eventStart).Milliseconds(),
+			TraceID:      eventTrace,
+		})
 		if fault.Code == "account_restricted" {
 			if _, recordErr := s.risk.restrict(req.AuthID, time.Now()); recordErr != nil {
 				fault = riskUnavailable()

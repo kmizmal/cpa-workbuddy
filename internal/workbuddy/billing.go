@@ -824,6 +824,9 @@ func (s *Service) runAccountCheckinRecord(ctx context.Context, callbackID string
 	}
 	res, nextRec := s.executeCNCheckin(ctx, callbackID, call, rec)
 	res = s.settleDailyWrite(key, res)
+	if res.attempted && (res.Outcome == "pending" || res.Outcome == "failed") {
+		emitRiskEvent(call, callbackID, riskEvent{Operation: "daily_checkin", Site: rec.Site.id, Decision: "write_uncertain", Count: 1, DurationMs: 0, TraceID: riskTraceID()})
+	}
 	s.cacheDailyStatus(nextRec.AuthIndex, res)
 	if res.Outcome == "claimed" || res.Outcome == "done" {
 		if snap, _, qErr := s.fetchQuotaWithRefresh(ctx, callbackID, call, nextRec); qErr == nil {
@@ -928,6 +931,9 @@ func (s *Service) runAccountDailyBonusRecord(ctx context.Context, callbackID str
 	}
 	res, nextRec := s.executeGlobalDailyBonus(ctx, callbackID, call, rec)
 	res = s.settleDailyWrite(key, res)
+	if res.attempted && (res.Outcome == "pending" || res.Outcome == "failed") {
+		emitRiskEvent(call, callbackID, riskEvent{Operation: "daily_bonus", Site: rec.Site.id, Decision: "write_uncertain", Count: 1, DurationMs: 0, TraceID: riskTraceID()})
+	}
 	s.cacheDailyStatus(nextRec.AuthIndex, res)
 	return res
 }

@@ -12,6 +12,15 @@ import (
 	"time"
 )
 
+const (
+	maxTransferText      = 8 << 20
+	maxTransferRequest   = maxTransferText + 1<<20
+	maxTransferRecords   = 2000
+	maxTransferTokenSize = 8 << 10
+	maxTransferDomain    = 255
+	maxTransferUID       = 256
+)
+
 // transferRecord is the JSON contract shared with dsh-connect-workbuddy.
 //
 // A record that cannot be imported does not abort the whole file: the parser
@@ -58,6 +67,9 @@ type transferMerge struct {
 }
 
 func parseTransferFile(raw []byte) ([]transferRecord, error) {
+	if len(raw) > maxTransferText {
+		return nil, failure("transfer_too_large", "transfer file exceeds the 8 MiB limit", 413)
+	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, failure("invalid_transfer", "transfer file is empty", 400)
 	}
@@ -68,6 +80,9 @@ func parseTransferFile(raw []byte) ([]transferRecord, error) {
 	items, ok := transferItems(parsed)
 	if !ok {
 		return nil, failure("invalid_transfer", "transfer file must be a JSON array or an accounts/data/records wrapper", 400)
+	}
+	if len(items) > maxTransferRecords {
+		return nil, failure("transfer_too_large", "transfer file exceeds the 2,000 record limit", 413)
 	}
 	records := make([]transferRecord, 0, len(items))
 	for i, item := range items {
@@ -200,6 +215,12 @@ func transferRecordProblem(record transferRecord, position int) string {
 	if !safeValue(record.AccessToken) || !safeValue(record.RefreshToken) || !safeValue(record.Domain) || !safeValue(domain) {
 		return fmt.Sprintf("item %d contains unsafe credential text", position)
 	}
+	if len(record.AccessToken) > maxTransferTokenSize || len(record.RefreshToken) > maxTransferTokenSize {
+		return fmt.Sprintf("item %d has a token exceeding %d bytes", position, maxTransferTokenSize)
+	}
+	if len(record.Domain) > maxTransferDomain || len(domain) > maxTransferDomain {
+		return fmt.Sprintf("item %d has a domain exceeding %d bytes", position, maxTransferDomain)
+	}
 	// The merge path validates the final UID and enterprise ID with safeValue
 	// through credentialSite. Check the same raw identities during preview so a
 	// record cannot look importable and then be silently skipped on confirm.
@@ -214,6 +235,9 @@ func transferRecordProblem(record transferRecord, position int) string {
 	}
 	if !safeValue(uid) || !safeValue(enterpriseID) {
 		return fmt.Sprintf("item %d contains unsafe credential text", position)
+	}
+	if len(uid) > maxTransferUID || len(enterpriseID) > maxTransferUID {
+		return fmt.Sprintf("item %d has an identity exceeding %d bytes", position, maxTransferUID)
 	}
 	if record.ExpiresAt < 0 || record.RefreshExpiresAt < 0 {
 		return fmt.Sprintf("item %d has a negative expiry", position)

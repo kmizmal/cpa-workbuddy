@@ -146,11 +146,17 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 		return jsonManagementResult(http.StatusOK, resp)
 
 	case method == http.MethodPost && path == base+"/transfer/preview":
+		if len(body) > maxTransferRequest {
+			return ManagementResult{}, failure("transfer_too_large", "transfer request exceeds the 8 MiB text limit", http.StatusRequestEntityTooLarge)
+		}
 		var req struct {
 			Text string `json:"text"`
 		}
 		if err := decode(body, &req); err != nil {
 			return ManagementResult{}, err
+		}
+		if len(req.Text) > maxTransferText {
+			return ManagementResult{}, failure("transfer_too_large", "transfer text exceeds the 8 MiB limit", http.StatusRequestEntityTooLarge)
 		}
 		preview, err := previewTransferFile([]byte(req.Text))
 		if err != nil {
@@ -199,12 +205,18 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 		return jsonManagementResult(http.StatusOK, map[string]any{"accounts": records})
 
 	case method == http.MethodPost && path == base+"/transfer/import":
+		if len(body) > maxTransferRequest {
+			return ManagementResult{}, failure("transfer_too_large", "transfer request exceeds the 8 MiB text limit", http.StatusRequestEntityTooLarge)
+		}
 		var req struct {
 			Text    string `json:"text"`
 			Indexes []int  `json:"indexes"`
 		}
 		if err := decode(body, &req); err != nil {
 			return ManagementResult{}, err
+		}
+		if len(req.Text) > maxTransferText {
+			return ManagementResult{}, failure("transfer_too_large", "transfer text exceeds the 8 MiB limit", http.StatusRequestEntityTooLarge)
 		}
 		result, err := importTransferRecords(call, req.Text, req.Indexes)
 		if err != nil {
