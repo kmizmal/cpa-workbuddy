@@ -14,7 +14,7 @@ import (
 
 func TestAutomaticDailyActionsSpreadAcrossAccounts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		start := schedulerTestMidnight()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{
@@ -86,13 +86,13 @@ func TestAutomaticDailyActionsCheckStatusAfterRestart(t *testing.T) {
 				return 404, []byte(`{}`)
 			}
 		}
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		res, err := s.RunAccountCheckin(context.Background(), "manual", h.call, "workbuddy-a")
 		s.Close()
 		if err != nil || res.Outcome != "claimed" {
 			t.Fatalf("manual check-in: %+v, %v", res, err)
 		}
-		s = workbuddy.New()
+		s = newSchedulerService(t)
 		defer s.Close()
 		s.EnsureScheduler(h.call)
 		time.Sleep(12*time.Hour + time.Second)
@@ -106,7 +106,7 @@ func TestAutomaticDailyActionsCheckStatusAfterRestart(t *testing.T) {
 func TestAutomaticDailyActionsDeduplicateAliasesAndRollOver(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		auth := parsedIdentity(t, "workbuddy", "")
 		h := newFakeHostHarness(t, []workbuddy.AuthData{auth, auth})
@@ -161,7 +161,7 @@ func TestAutomaticDailyActionsDeduplicateAliasesAndRollOver(t *testing.T) {
 func TestAutomaticDailyActionsRespectAccountsDisabledAfterPlanning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{
 			parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "team"),
@@ -188,6 +188,16 @@ func TestAutomaticDailyActionsRespectAccountsDisabledAfterPlanning(t *testing.T)
 			t.Errorf("got %d requests after disabling planned accounts; want none", probes)
 		}
 	})
+}
+
+func newSchedulerService(t *testing.T) *workbuddy.Service {
+	t.Helper()
+	s := workbuddy.New()
+	if err := s.Reconfigure([]byte("auto_checkin_enabled: true\n")); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	return s
 }
 
 func schedulerTestMidnight() time.Time {

@@ -116,6 +116,7 @@ type Service struct {
 	usage        *usageTracker
 	risk         *riskState
 	admission    *admission
+	ledger       *writeLedger
 }
 
 func New() *Service {
@@ -139,6 +140,7 @@ func New() *Service {
 	}
 	s.risk = newRiskState(s.configPath)
 	s.admission = newAdmission()
+	s.ledger = newWriteLedger(s.configPath)
 	return s
 }
 

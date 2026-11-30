@@ -56,7 +56,7 @@ func DefaultPluginConfig() PluginConfig {
 	return PluginConfig{
 		CNModelPrefix:          true,
 		IntlModelPrefix:        true,
-		AutoCheckinEnabled:     true,
+		AutoCheckinEnabled:     false,
 		AutoCheckinTime:        DefaultAutoCheckinTime,
 		ChatGlobalConcurrency:  8,
 		ChatAuthConcurrency:    2,
@@ -91,8 +91,8 @@ func ConfigFields() []ConfigField {
 		{
 			Name:        "auto_checkin_enabled",
 			Type:        "boolean",
-			Default:     true,
-			Description: "Enable daily scheduled check-in (CN) and growth bonus report (Global)",
+			Default:     false,
+			Description: "Enable daily scheduled check-in (CN) and growth bonus report (Global); off by default",
 		},
 		{
 			Name:        "auto_checkin_time",

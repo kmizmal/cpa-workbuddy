@@ -134,6 +134,7 @@ type DailyActionResult struct {
 	TodayDate   string    `json:"today_date,omitempty"`
 	Message     string    `json:"message,omitempty"`
 	PerformedAt time.Time `json:"performed_at"`
+	attempted   bool
 }
 
 // AccountBillingSnapshot caches the latest quota and daily action status for one credential.
@@ -808,7 +809,20 @@ func (s *Service) runAccountCheckinRecord(ctx context.Context, callbackID string
 		}
 	}
 
+	key, blocked := s.beginDailyWrite(rec, "checkin", "checkin")
+	if blocked != nil {
+		if blocked.Outcome == "done" {
+			// A confirmed prior submission still gets a read-only status
+			// probe so the panel can refresh its display, never a second POST.
+			if probe, _, probeErr := s.probeCNCheckin(ctx, callbackID, call, rec); probeErr == nil && probe.Outcome == "done" {
+				probe.Message = "今日已提交并确认，未重复发送"
+				return probe
+			}
+		}
+		return *blocked
+	}
 	res, nextRec := s.executeCNCheckin(ctx, callbackID, call, rec)
+	res = s.settleDailyWrite(key, res)
 	s.cacheDailyStatus(nextRec.AuthIndex, res)
 	if res.Outcome == "claimed" || res.Outcome == "done" {
 		if snap, _, qErr := s.fetchQuotaWithRefresh(ctx, callbackID, call, nextRec); qErr == nil {
@@ -816,6 +830,68 @@ func (s *Service) runAccountCheckinRecord(ctx context.Context, callbackID string
 		}
 	}
 	return res
+}
+
+// beginDailyWrite gates a side-effecting daily action through the durable
+// ledger. It returns a ready result when the action must not be sent.
+func (s *Service) beginDailyWrite(rec hostAuthRecord, action, kind string) (string, *DailyActionResult) {
+	now := time.Now()
+	key := writeLedgerKey(rec.Auth.ID, action, now)
+	state, err := s.ledger.begin(key, now)
+	if err != nil {
+		res := dailyLedgerFailure(rec, kind, "写入账本不可用，未发送写请求，请人工核对")
+		return "", &res
+	}
+	switch state {
+	case "confirmed":
+		outcome := "done"
+		message := "今日已提交并确认，未重复发送"
+		if action == "daily_bonus" {
+			outcome = "already_lit"
+			message = "今日已点亮并确认，未重复发送"
+		}
+		res := DailyActionResult{AuthIndex: rec.AuthIndex, AuthID: rec.Auth.ID, Label: rec.Auth.Label, Site: rec.Site.id, Kind: kind, Outcome: outcome, Message: message, PerformedAt: now.UTC()}
+		return "", &res
+	case "pending":
+		res := dailyLedgerFailure(rec, kind, "此前提交结果不确定，已阻止重复发送，请人工核对")
+		return "", &res
+	}
+	return key, nil
+}
+
+func (s *Service) settleDailyWrite(key string, res DailyActionResult) DailyActionResult {
+	if key == "" {
+		return res
+	}
+	status := "uncertain"
+	switch res.Outcome {
+	case "claimed", "done", "lit", "already_lit":
+		status = "confirmed"
+	case "ineligible", "inactive", "skipped":
+		status = ""
+	case "pending", "failed":
+		if !res.attempted {
+			status = ""
+		}
+	}
+	if err := s.ledger.settle(key, status, time.Now()); err != nil {
+		res.Outcome = "failed"
+		res.Message = "写入结果未能持久记录，请人工核对"
+	}
+	return res
+}
+
+func dailyLedgerFailure(rec hostAuthRecord, kind, message string) DailyActionResult {
+	return DailyActionResult{
+		AuthIndex:   rec.AuthIndex,
+		AuthID:      rec.Auth.ID,
+		Label:       rec.Auth.Label,
+		Site:        rec.Site.id,
+		Kind:        kind,
+		Outcome:     "failed",
+		Message:     message,
+		PerformedAt: time.Now().UTC(),
+	}
 }
 
 // RunAccountDailyBonus executes Global growth center daily bonus (30/50 credits) via heatmap probe + /v2/report.
@@ -845,7 +921,12 @@ func (s *Service) runAccountDailyBonusRecord(ctx context.Context, callbackID str
 		}
 	}
 
+	key, blocked := s.beginDailyWrite(rec, "daily_bonus", "daily_bonus")
+	if blocked != nil {
+		return *blocked
+	}
 	res, nextRec := s.executeGlobalDailyBonus(ctx, callbackID, call, rec)
+	res = s.settleDailyWrite(key, res)
 	s.cacheDailyStatus(nextRec.AuthIndex, res)
 	return res
 }
@@ -925,90 +1006,49 @@ func (s *Service) executeCNCheckin(ctx context.Context, callbackID string, call 
 		return res, rec
 	}
 
-	const maxAttempts = 3
-	for attempt := range maxAttempts {
-		var got cnCheckinResultDTO
-		_, err := callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, cnDailyCheckinPath, []byte("{}"), &got)
-		if err == nil {
-			res.Outcome = "claimed"
-			res.Credit = float64(got.Credit)
-			if res.Credit <= 0 {
-				res.Credit = 100
-			}
-			res.StreakDays = got.StreakDays
-			if strings.TrimSpace(got.Message) != "" {
-				res.Message = got.Message
-			} else {
-				res.Message = fmt.Sprintf("签到成功，获得 %.0f 积分", res.Credit)
-			}
-			res.PerformedAt = time.Now().UTC()
-			return res, rec
+	var got cnCheckinResultDTO
+	res.attempted = true
+	_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, cnDailyCheckinPath, []byte("{}"), &got)
+	res.PerformedAt = time.Now().UTC()
+	if err == nil {
+		res.Outcome = "claimed"
+		res.Credit = float64(got.Credit)
+		if res.Credit <= 0 {
+			res.Credit = 100
 		}
-
-		apiErr, ok := err.(*apiCallError)
-		if !ok {
-			res.Outcome = "failed"
-			res.Message = err.Error()
-			res.PerformedAt = time.Now().UTC()
-			return res, rec
+		res.StreakDays = got.StreakDays
+		if strings.TrimSpace(got.Message) != "" {
+			res.Message = got.Message
+		} else {
+			res.Message = fmt.Sprintf("签到成功，获得 %.0f 积分", res.Credit)
 		}
-
-		switch apiErr.code {
-		case 1001, 10001:
-			res.Outcome = "done"
-			res.Message = "今日已签到"
-			res.PerformedAt = time.Now().UTC()
-			return res, rec
-		case 1002:
-			res.Outcome = "ineligible"
-			res.Message = nonEmptyOr(apiErr.message, "当前账号暂不具备签到资格")
-			res.PerformedAt = time.Now().UTC()
-			return res, rec
-		case 1003:
-			res.Outcome = "inactive"
-			res.Message = nonEmptyOr(apiErr.message, "当前签到活动未开启")
-			res.PerformedAt = time.Now().UTC()
-			return res, rec
-		}
-
-		if apiErr.status == http.StatusUnauthorized || apiErr.invalidToken {
-			var probe resourceSummaryDTO
-			if _, probeErr := callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, resourceSummaryPath, []byte("{}"), &probe); probeErr == nil {
-				res.Outcome = "ineligible"
-				res.Message = "账号凭证有效，但该账号签到受限于官方客户端环境"
-				res.PerformedAt = time.Now().UTC()
-				return res, rec
-			}
-			if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
-				rec = refreshed
-				continue
-			}
-			res.Outcome = "failed"
-			res.Message = "凭证已失效，请重新登录"
-			res.PerformedAt = time.Now().UTC()
-			return res, rec
-		}
-
-		transient := apiErr.status >= 500 || apiErr.code == 10000
-		if transient && attempt+1 < maxAttempts {
-			if sleepCtx(ctx, 250*time.Millisecond) != nil {
-				res.Outcome = "failed"
-				res.Message = "签到请求已取消"
-				res.PerformedAt = time.Now().UTC()
-				return res, rec
-			}
-			continue
-		}
-
-		res.Outcome = "failed"
-		res.Message = apiErr.Error()
-		res.PerformedAt = time.Now().UTC()
 		return res, rec
 	}
 
-	res.Outcome = "failed"
-	res.Message = "签到重试次数已耗尽"
-	res.PerformedAt = time.Now().UTC()
+	apiErr, ok := err.(*apiCallError)
+	if !ok {
+		res.Outcome = "failed"
+		res.Message = err.Error()
+		return res, rec
+	}
+	switch apiErr.code {
+	case 1001, 10001:
+		res.Outcome = "done"
+		res.Message = "今日已签到"
+	case 1002:
+		res.Outcome = "ineligible"
+		res.Message = nonEmptyOr(apiErr.message, "当前账号暂不具备签到资格")
+	case 1003:
+		res.Outcome = "inactive"
+		res.Message = nonEmptyOr(apiErr.message, "当前签到活动未开启")
+	default:
+		res.Outcome = "failed"
+		if apiErr.status == http.StatusUnauthorized || apiErr.invalidToken {
+			res.Message = "凭证已失效，请重新登录"
+		} else {
+			res.Message = apiErr.Error()
+		}
+	}
 	return res, rec
 }
 
@@ -1088,14 +1128,10 @@ func (s *Service) executeGlobalDailyBonus(ctx context.Context, callbackID string
 		return res, rec
 	}
 
-	// Never blindly retry /v2/report on ambiguous failures to avoid double-counting score.
+	// Never retry /v2/report on ambiguous failures, including auth failures:
+	// the event may already have been counted upstream.
+	res.attempted = true
 	_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, intlReportPath, payload, nil)
-	if err != nil && isAPIUnauthorized(err) {
-		if refreshed, rErr := s.refreshAndSaveRecord(ctx, callbackID, call, rec); rErr == nil {
-			rec = refreshed
-			_, err = callWorkBuddyAPI(ctx, s.risk, rec, callbackID, call, http.MethodPost, intlReportPath, payload, nil)
-		}
-	}
 	res.PerformedAt = time.Now().UTC()
 	if err != nil {
 		res.Outcome = "failed"
@@ -1159,6 +1195,10 @@ func (s *Service) RunAllDailyActions(ctx context.Context, callbackID string, cal
 	if err != nil {
 		return nil, err
 	}
+	const maxDailyBatch = 20
+	if len(entries) > maxDailyBatch {
+		return nil, failure("batch_too_large", "daily batch exceeds the 20-account limit", http.StatusBadRequest)
+	}
 	results := make([]DailyActionResult, 0, len(entries))
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -1166,6 +1206,11 @@ func (s *Service) RunAllDailyActions(ctx context.Context, callbackID string, cal
 		}
 		if entry.Disabled || entry.AuthIndex == "" {
 			continue
+		}
+		if len(results) > 0 {
+			if err := sleepCtx(ctx, time.Second); err != nil {
+				return results, err
+			}
 		}
 		rec, err := s.resolveAuthRecord(ctx, callbackID, call, entry.AuthIndex, nil)
 		if err != nil {

@@ -12,7 +12,7 @@ func TestAutomaticDailyActionsWaitForAccountsDuringWindow(t *testing.T) {
 	for _, failFirstList := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			schedulerTestMidnight()
-			s := workbuddy.New()
+			s := newSchedulerService(t)
 			defer s.Close()
 			h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", "")})
 			files := h.files
@@ -48,7 +48,7 @@ func TestAutomaticDailyActionsDoNotStartCheckinAfterWindowCloses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
 		time.Sleep(11*time.Hour + 59*time.Minute)
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", "")})
 		stored := h.authMap["workbuddy-a"]["json"].(map[string]any)
@@ -79,7 +79,7 @@ func TestAutomaticDailyActionsDoNotStartCheckinAfterWindowCloses(t *testing.T) {
 func TestAutomaticDailyActionsUseAnotherCredentialAfterFailedProbe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		auth := parsedIdentity(t, "workbuddy", "")
 		h := newFakeHostHarness(t, []workbuddy.AuthData{auth, auth})

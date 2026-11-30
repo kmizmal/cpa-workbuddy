@@ -12,7 +12,7 @@ import (
 func TestAutomaticDailyActionsAccountAddedAfterSnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "team")})
 		files := h.files
@@ -38,7 +38,7 @@ func TestAutomaticDailyActionsAccountAddedAfterSnapshot(t *testing.T) {
 func TestAutomaticDailyActionsDisabledDuringStatusRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", "")})
 		var probes, submissions int
@@ -62,7 +62,7 @@ func TestAutomaticDailyActionsDisabledDuringStatusRequest(t *testing.T) {
 func TestAutomaticDailyActionsRequeueAfterTemporaryDisable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", ""), parsedIdentity(t, "workbuddy", "team")})
 		var probes, submissions int
@@ -89,8 +89,8 @@ func TestAutomaticDailyActionsRequeueAfterTemporaryDisable(t *testing.T) {
 		h.mu.Unlock()
 		time.Sleep(3*time.Hour + time.Second)
 		synctest.Wait()
-		if probes != 3 || submissions != 2 {
-			t.Errorf("after re-enable: got %d probes/%d submissions, want 3/2", probes, submissions)
+		if probes != 2 || submissions != 1 {
+			t.Errorf("after re-enable: got %d probes/%d submissions, want 2/1 (uncertain attempt must not be retried)", probes, submissions)
 		}
 	})
 }
@@ -98,7 +98,7 @@ func TestAutomaticDailyActionsRequeueAfterTemporaryDisable(t *testing.T) {
 func TestAutomaticDailyActionsSlowSuccessWithStaleStatusAndAliases(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		auth := parsedIdentity(t, "workbuddy", "")
 		h := newFakeHostHarness(t, []workbuddy.AuthData{auth, auth})
@@ -128,9 +128,9 @@ func TestAutomaticDailyActionsAmbiguousSubmissionSurvivesMidnightReplan(t *testi
 	t.Cleanup(func() { time.Local = oldLocal })
 	synctest.Test(t, func(t *testing.T) {
 		midnight := schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
-		if err := s.Reconfigure([]byte("auto_checkin_time: '23:00'\n")); err != nil {
+		if err := s.Reconfigure([]byte("auto_checkin_enabled: true\nauto_checkin_time: '23:00'\n")); err != nil {
 			t.Fatal(err)
 		}
 		h := newFakeHostHarness(t, []workbuddy.AuthData{parsedIdentity(t, "workbuddy", "")})
@@ -153,7 +153,7 @@ func TestAutomaticDailyActionsAmbiguousSubmissionSurvivesMidnightReplan(t *testi
 			t.Fatal("no submission in the previous anchor's active window")
 		}
 		synctest.Wait()
-		if err := s.Reconfigure([]byte("auto_checkin_time: '00:30'\n")); err != nil {
+		if err := s.Reconfigure([]byte("auto_checkin_enabled: true\nauto_checkin_time: '00:30'\n")); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Until(midnight.Add(3*time.Hour + 31*time.Minute)))
@@ -167,7 +167,7 @@ func TestAutomaticDailyActionsAmbiguousSubmissionSurvivesMidnightReplan(t *testi
 func TestAutomaticDailyActionsAmbiguousSubmissionDoesNotRetryOrUseAlias(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		schedulerTestMidnight()
-		s := workbuddy.New()
+		s := newSchedulerService(t)
 		defer s.Close()
 		auth := parsedIdentity(t, "workbuddy", "")
 		h := newFakeHostHarness(t, []workbuddy.AuthData{auth, auth})

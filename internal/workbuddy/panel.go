@@ -212,18 +212,15 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 				return ManagementResult{}, err
 			}
 		}
-		if idx := strings.TrimSpace(req.AuthIndex); idx != "" {
-			res, err := s.RunAccountCheckin(ctx, callbackID, call, idx)
-			if err != nil {
-				return ManagementResult{}, err
-			}
-			return jsonManagementResult(http.StatusOK, map[string]any{"results": []DailyActionResult{res}})
+		idx := strings.TrimSpace(req.AuthIndex)
+		if idx == "" {
+			return ManagementResult{}, failure("invalid_request", "auth_index is required; bulk daily writes are disabled", http.StatusBadRequest)
 		}
-		results, err := s.RunAllDailyActions(ctx, callbackID, call, "checkin")
+		res, err := s.RunAccountCheckin(ctx, callbackID, call, idx)
 		if err != nil {
 			return ManagementResult{}, err
 		}
-		return jsonManagementResult(http.StatusOK, map[string]any{"results": results})
+		return jsonManagementResult(http.StatusOK, map[string]any{"results": []DailyActionResult{res}})
 
 	case method == http.MethodPost && path == base+"/daily-bonus":
 		var req struct {
@@ -234,18 +231,15 @@ func (s *Service) HandleManagement(ctx context.Context, callbackID string, call 
 				return ManagementResult{}, err
 			}
 		}
-		if idx := strings.TrimSpace(req.AuthIndex); idx != "" {
-			res, err := s.RunAccountDailyBonus(ctx, callbackID, call, idx)
-			if err != nil {
-				return ManagementResult{}, err
-			}
-			return jsonManagementResult(http.StatusOK, map[string]any{"results": []DailyActionResult{res}})
+		idx := strings.TrimSpace(req.AuthIndex)
+		if idx == "" {
+			return ManagementResult{}, failure("invalid_request", "auth_index is required; bulk daily writes are disabled", http.StatusBadRequest)
 		}
-		results, err := s.RunAllDailyActions(ctx, callbackID, call, "daily_bonus")
+		res, err := s.RunAccountDailyBonus(ctx, callbackID, call, idx)
 		if err != nil {
 			return ManagementResult{}, err
 		}
-		return jsonManagementResult(http.StatusOK, map[string]any{"results": results})
+		return jsonManagementResult(http.StatusOK, map[string]any{"results": []DailyActionResult{res}})
 
 	case method == http.MethodGet && path == base+"/settings":
 		return jsonManagementResult(http.StatusOK, map[string]any{

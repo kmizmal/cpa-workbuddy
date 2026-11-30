@@ -3023,10 +3023,10 @@
               </div>
               <div id="valDailyDone" class="cell-value">--</div>
               <div class="cell-inline-actions">
-                <button type="button" id="btnCheckinAll" class="btn btn-secondary btn-xs" onclick="runBatch('/checkin', 'btnCheckinAll', '国内一键签到')" disabled>
+                <button type="button" id="btnCheckinAll" class="btn btn-secondary btn-xs" onclick="runBatch('/checkin', 'btnCheckinAll', '国内一键签到')" disabled hidden>
                   <span>国内签到</span>
                 </button>
-                <button type="button" id="btnBonusAll" class="btn btn-secondary btn-xs" onclick="runBatch('/daily-bonus', 'btnBonusAll', '国际一键点亮')" disabled>
+                <button type="button" id="btnBonusAll" class="btn btn-secondary btn-xs" onclick="runBatch('/daily-bonus', 'btnBonusAll', '国际一键点亮')" disabled hidden>
                   <span>国际点亮</span>
                 </button>
               </div>
@@ -3335,7 +3335,7 @@
                 </div>
                 <div class="field-control">
                   <label class="toggle-switch">
-                    <input type="checkbox" id="cfgAutoEnabled" checked onchange="onConfigFormInput()">
+                    <input type="checkbox" id="cfgAutoEnabled" onchange="onConfigFormInput()">
                     <span class="toggle-slider"></span>
                   </label>
                 </div>

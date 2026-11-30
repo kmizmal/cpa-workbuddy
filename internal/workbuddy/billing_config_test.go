@@ -23,7 +23,7 @@ func TestConfigYAMLAndOptionAModelPrefixRouting(t *testing.T) {
 
 	// Default config enables both prefixes.
 	cfg := s.Config()
-	if !cfg.CNModelPrefix || !cfg.IntlModelPrefix || !cfg.AutoCheckinEnabled || cfg.AutoCheckinTime != "09:00" {
+	if !cfg.CNModelPrefix || !cfg.IntlModelPrefix || cfg.AutoCheckinEnabled || cfg.AutoCheckinTime != "09:00" {
 		t.Fatalf("unexpected default config: %+v", cfg)
 	}
 
@@ -32,7 +32,7 @@ func TestConfigYAMLAndOptionAModelPrefixRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg = s.Config()
-	if cfg.CNModelPrefix || !cfg.IntlModelPrefix || !cfg.AutoCheckinEnabled || cfg.AutoCheckinTime != "08:30" {
+	if cfg.CNModelPrefix || !cfg.IntlModelPrefix || cfg.AutoCheckinEnabled || cfg.AutoCheckinTime != "08:30" {
 		t.Fatalf("unexpected reconfigured values: %+v", cfg)
 	}
 
@@ -407,11 +407,11 @@ func TestCNCheckinGlobalDailyBonusAndQuotaRPC(t *testing.T) {
 	if err != nil || creditsRes.StatusCode != 200 {
 		t.Fatalf("unexpected /credits response: status=%d err=%v", creditsRes.StatusCode, err)
 	}
-	checkinRes, err := s.HandleManagement(context.Background(), "cb-checkin-all", h.call, http.MethodPost, "/v0/management/plugins/cpa-workbuddy/checkin", url.Values{}, []byte(`{}`), "0.2.4")
+	checkinRes, err := s.HandleManagement(context.Background(), "cb-checkin-all", h.call, http.MethodPost, "/v0/management/plugins/cpa-workbuddy/checkin", url.Values{}, []byte(`{"auth_index":"workbuddy-a"}`), "0.2.4")
 	if err != nil || checkinRes.StatusCode != 200 {
 		t.Fatalf("unexpected /checkin response: status=%d err=%v", checkinRes.StatusCode, err)
 	}
-	bonusRes, err := s.HandleManagement(context.Background(), "cb-bonus-all", h.call, http.MethodPost, "/v0/management/plugins/cpa-workbuddy/daily-bonus", url.Values{}, []byte(`{}`), "0.2.4")
+	bonusRes, err := s.HandleManagement(context.Background(), "cb-bonus-all", h.call, http.MethodPost, "/v0/management/plugins/cpa-workbuddy/daily-bonus", url.Values{}, []byte(`{"auth_index":"workbuddy-ai-b"}`), "0.2.4")
 	if err != nil || bonusRes.StatusCode != 200 {
 		t.Fatalf("unexpected /daily-bonus response: status=%d err=%v", bonusRes.StatusCode, err)
 	}
