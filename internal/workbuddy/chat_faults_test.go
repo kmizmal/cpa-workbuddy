@@ -68,7 +68,7 @@ func TestExecutionFaultClassesAndSafeRetryHints(t *testing.T) {
 				t.Fatalf("fault=%+v", detail)
 			}
 			wantRetry := tc.retry
-			if tc.name == "timeout" || tc.name == "invalid-header" {
+			if tc.name == "timeout" || tc.name == "invalid-header" || tc.name == "server" {
 				wantRetry = ""
 			}
 			if detail.RetryAfter != wantRetry {

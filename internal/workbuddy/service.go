@@ -117,6 +117,7 @@ type Service struct {
 	risk         *riskState
 	admission    *admission
 	ledger       *writeLedger
+	cooldown     *cooldown
 }
 
 func New() *Service {
@@ -141,6 +142,7 @@ func New() *Service {
 	s.risk = newRiskState(s.configPath)
 	s.admission = newAdmission()
 	s.ledger = newWriteLedger(s.configPath)
+	s.cooldown = newCooldown()
 	return s
 }
 
@@ -548,6 +550,7 @@ type upstreamError struct {
 	code         int
 	invalidToken bool
 	authReason   string
+	retryAfter   string
 }
 
 func (e *upstreamError) Error() string { return "WorkBuddy request failed" }
@@ -606,12 +609,13 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 		Data json.RawMessage `json:"data"`
 	}
 	status := envelope.Result.StatusCode
+	retryAfter := retryAfterValue(chatHeader(envelope.Result.Headers, "Retry-After"), time.Now())
 	authReason := authenticationReason(status, envelope.Result.Headers, envelope.Result.Body)
 	if status == 401 || status >= 500 || authReason != "" {
-		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason}
+		return &upstreamError{status: status, invalidToken: authReason == "invalid_token", authReason: authReason, retryAfter: retryAfter}
 	}
 	if status == 408 || status == 429 {
-		return &upstreamError{status: status}
+		return &upstreamError{status: status, retryAfter: retryAfter}
 	}
 	if json.Unmarshal(envelope.Result.Body, &data) != nil {
 		return failure("invalid_upstream", "WorkBuddy returned an invalid response", 502)
@@ -626,7 +630,7 @@ func request(ctx context.Context, chosen site, callbackID string, call func(stri
 		code = parsed
 	}
 	if status < 200 || status >= 300 || code != 0 {
-		return &upstreamError{status: status, code: code, authReason: authReason}
+		return &upstreamError{status: status, code: code, authReason: authReason, retryAfter: retryAfter}
 	}
 	if len(data.Data) == 0 || string(data.Data) == "null" {
 		return nil

@@ -233,6 +233,7 @@ type apiCallError struct {
 	message      string
 	invalidToken bool
 	unreadable   bool
+	retryAfter   string
 }
 
 func (e *apiCallError) Error() string {
@@ -1342,6 +1343,7 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 	}
 
 	status := envelope.Result.StatusCode
+	retryAfter := retryAfterValue(chatHeader(envelope.Result.Headers, "Retry-After"), time.Now())
 	rawBody := bytes.TrimSpace(envelope.Result.Body)
 	authReason := authenticationReason(status, envelope.Result.Headers, rawBody)
 	if status == http.StatusUnauthorized || authReason != "" {
@@ -1352,7 +1354,7 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 		}
 	}
 	if status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
-		return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status)}
+		return nil, &apiCallError{status: status, message: fmt.Sprintf("WorkBuddy upstream HTTP %d", status), retryAfter: retryAfter}
 	}
 	if len(rawBody) == 0 {
 		if status < 200 || status >= 300 {
@@ -1388,7 +1390,7 @@ func callWorkBuddyAPI(ctx context.Context, risk *riskState, rec hostAuthRecord, 
 		msg = strings.TrimSpace(wrapped.Msg)
 	}
 	if status < 200 || status >= 300 || code != 0 {
-		return nil, &apiCallError{status: status, code: code, message: msg}
+		return nil, &apiCallError{status: status, code: code, message: msg, retryAfter: retryAfter}
 	}
 
 	payload := rawBody
@@ -1418,7 +1420,9 @@ func toPublicError(err error) error {
 		if status == 0 || (status >= 200 && status < 300) {
 			status = 502
 		}
-		return failure("upstream_error", apiErr.Error(), status)
+		detail := failure("upstream_error", apiErr.Error(), status)
+		detail.RetryAfter = apiErr.retryAfter
+		return detail
 	}
 	return failure("upstream_error", err.Error(), 502)
 }

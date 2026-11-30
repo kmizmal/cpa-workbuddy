@@ -17,7 +17,7 @@ func TestRuntimeExportsNativeRetryAfterSeconds(t *testing.T) {
 	}{
 		{"seconds", "17", 17, 17},
 		{"padded_seconds", "00017", 17, 17},
-		{"elapsed_date", "Wed, 21 Oct 2015 07:28:00 GMT", 0, 0},
+		{"elapsed_date", "Wed, 21 Oct 2015 07:28:00 GMT", -1, -1},
 		{"future_date", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat), 3500, 3600},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -74,7 +74,11 @@ func TestRuntimeExportsNativeRetryAfterSeconds(t *testing.T) {
 				t.Fatal(err)
 			}
 			delay := response.Error.RetryAfterSeconds
-			if response.OK || response.Error.Code != "rate_limit_exceeded" || response.Error.HTTPStatus != 429 || delay == nil || *delay < test.minimum || *delay > test.maximum || closes != 1 {
+			validWait := delay != nil && *delay >= test.minimum && *delay <= test.maximum
+			if test.minimum < 0 {
+				validWait = delay == nil
+			}
+			if response.OK || response.Error.Code != "rate_limit_exceeded" || response.Error.HTTPStatus != 429 || !validWait || closes != 1 {
 				t.Fatalf("rate limit lost native retry guidance or stream release: %+v closes=%d", response, closes)
 			}
 		})

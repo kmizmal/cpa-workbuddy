@@ -86,22 +86,27 @@ func rotatedAuth(base AuthData, next credential) (AuthData, error) {
 
 func refreshFailure(err error) error {
 	if detail, ok := errors.AsType[*upstreamError](err); ok {
+		withWait := func(code, message string, status int) *Error {
+			waiting := failure(code, message, status)
+			waiting.RetryAfter = detail.retryAfter
+			return waiting
+		}
 		if detail.authReason == "invalid_grant" || detail.authReason == "revoked" {
-			return failure("invalid_grant", "WorkBuddy refused the refresh grant; sign in again", 401)
+			return withWait("invalid_grant", "WorkBuddy refused the refresh grant; sign in again", 401)
 		}
 		if detail.status == 401 || detail.code == 11001 || detail.code == 12153 {
-			return failure("refresh_rejected", "WorkBuddy refused the refresh token; sign in again", 401)
+			return withWait("refresh_rejected", "WorkBuddy refused the refresh token; sign in again", 401)
 		}
 		if detail.status == 408 {
-			return failure("refresh_timeout", "WorkBuddy token refresh timed out", 504)
+			return withWait("refresh_timeout", "WorkBuddy token refresh timed out", 504)
 		}
 		if detail.status == 429 {
-			return failure("refresh_rate_limited", "WorkBuddy token refresh was rate limited", 429)
+			return withWait("refresh_rate_limited", "WorkBuddy token refresh was rate limited", 429)
 		}
 		if detail.status >= 400 && detail.status < 500 {
-			return failure("refresh_failed", "WorkBuddy token refresh was refused", detail.status)
+			return withWait("refresh_failed", "WorkBuddy token refresh was refused", detail.status)
 		}
-		return failure("refresh_failed", "WorkBuddy token refresh failed", 502)
+		return withWait("refresh_failed", "WorkBuddy token refresh failed", 502)
 	}
 	if detail, ok := errors.AsType[*Error](err); ok {
 		if detail.Code == "login_cancelled" {

@@ -207,19 +207,5 @@ func chatHTTPFailure(status int, headers map[string][]string, body []byte) *Erro
 	if matched != "" {
 		message += " (upstream code " + matched + ")"
 	}
-	return &Error{Code: code, Message: message, HTTPStatus: status, UpstreamCode: matched, RetryAfter: safeRetryAfter(chatHeader(headers, "Retry-After"))}
-}
-
-func safeRetryAfter(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) == 0 || len(value) > 128 || !safeValue(value) {
-		return ""
-	}
-	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil && seconds <= uint64((1<<63-1)/time.Second) {
-		return value
-	}
-	if _, err := http.ParseTime(value); err == nil {
-		return value
-	}
-	return ""
+	return &Error{Code: code, Message: message, HTTPStatus: status, UpstreamCode: matched, RetryAfter: retryAfterValue(chatHeader(headers, "Retry-After"), time.Now())}
 }

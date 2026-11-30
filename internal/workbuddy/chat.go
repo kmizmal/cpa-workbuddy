@@ -144,6 +144,10 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 		finish()
 		return nil, err
 	}
+	if err := s.cooldown.wait(time.Now(), cooldownAccountKey(req.AuthID), cooldownModelKey(prepared.siteID, prepared.model), cooldownChatRouteKey); err != nil {
+		finish()
+		return nil, err
+	}
 	release, err := s.admission.admitChat(s.Config(), req.AuthID, time.Now())
 	if err != nil {
 		finish()
@@ -217,6 +221,7 @@ func (s *Service) execute(ctx context.Context, method string, raw []byte, call f
 			body = nil
 		}
 		fault := chatHTTPFailure(opened.StatusCode, opened.Headers, body)
+		s.holdChatCooldown(req.AuthID, prepared.siteID, prepared.model, fault, time.Now())
 		if fault.Code == "account_restricted" {
 			if _, recordErr := s.risk.restrict(req.AuthID, time.Now()); recordErr != nil {
 				fault = riskUnavailable()
